@@ -5,7 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"time"
 )
+
+// saveTimeout bounds the one write that must not be skipped. Short on purpose:
+// a store this slow is a failure, not a delay worth waiting out.
+const saveTimeout = 5 * time.Second
 
 type Store interface {
 	Get(ctx context.Context, runID, step string) (json.RawMessage, bool, error)
@@ -55,7 +60,16 @@ func Step[T any](ctx context.Context, c *Ctx, name string, fn func() (T, error))
 	if err != nil {
 		return zero, fmt.Errorf("justonce: encoding step %s of run %s: %w", name, c.RunID, err)
 	}
-	if err := c.store.Set(ctx, c.RunID, name, saved); err != nil {
+
+	// The side effect already happened. Writing it down is no longer the
+	// caller's business, so a client hanging up must not cancel this: that is
+	// the window where a refund exists and nothing knows about it.
+	// WithoutCancel keeps the values on ctx and drops the cancellation, which
+	// also drops any deadline, so the deadline has to be ours.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+	defer cancel()
+
+	if err := c.store.Set(saveCtx, c.RunID, name, saved); err != nil {
 		return zero, fmt.Errorf("justonce: saving step %s of run %s: %w", name, c.RunID, err)
 	}
 	return out, nil
