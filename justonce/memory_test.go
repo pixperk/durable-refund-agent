@@ -159,13 +159,15 @@ func TestMemoryStoreIsSafeUnderConcurrentUse(t *testing.T) {
 
 // TestKeysCollideAcrossTheSeparator pins a gap rather than a guarantee.
 //
-// key joins two strings with a colon and nothing stops either side containing
-// one, so (runID, step) pairs are not uniquely addressable. The run id arrives
-// in the request body, which makes this untrusted input shaping a store key.
-// Today's step names are "llm-N" and "tool-N-N", so no reachable collision
-// exists, but nothing in the engine is holding that line.
+// key joins two strings with a colon and nothing in the engine stops either
+// side containing one, so (runID, step) pairs are not uniquely addressable
+// here. What closes the hole is the boundary, not the engine: the handler
+// constrains run_id to [A-Za-z0-9_-]{1,64}, so no reachable request can shape
+// a colliding key, and step names are generated rather than supplied.
 //
-// Invert this test once the handler constrains run ids.
+// This test therefore stays as it is. Invert it only if key itself is changed
+// to length-prefix or escape its parts, and read the handler's check before
+// deciding the engine is safe on its own.
 func TestKeysCollideAcrossTheSeparator(t *testing.T) {
 	t.Parallel()
 

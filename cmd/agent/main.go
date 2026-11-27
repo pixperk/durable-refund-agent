@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"syscall"
 	"time"
 
@@ -38,6 +39,13 @@ import (
 
 // a ticket body larger than this is not a support message.
 const maxBody = 64 << 10
+
+// runIDPattern bounds a value that arrives in the request body, goes into every
+// log line for the run, and from stage 2 onwards becomes part of a redis key.
+// 64 characters holds a uuid or a ulid with room to spare, and the character
+// set leaves no way to smuggle in a separator, a newline or a key that
+// addresses something else.
+var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type server struct {
 	agent *agent.Agent
@@ -202,6 +210,12 @@ func (s *server) handleTicket(w http.ResponseWriter, r *http.Request) {
 		// every attempt, so a retry would be a fresh run and would redo
 		// everything, which is the failure the engine exists to stop.
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "run_id is required"})
+		return
+	}
+	if !runIDPattern.MatchString(req.RunID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "run_id must be 1 to 64 characters of letters, digits, underscore or hyphen",
+		})
 		return
 	}
 

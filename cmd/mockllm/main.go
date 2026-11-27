@@ -45,6 +45,17 @@ type functionCall struct {
 type chatRequest struct {
 	Model    string    `json:"model"`
 	Messages []message `json:"messages"`
+	// Tools is read only to refuse a script that drifts from the registry. The
+	// mock does not choose from this list, which is exactly why it has to
+	// check itself against it.
+	Tools []toolDef `json:"tools,omitempty"`
+}
+
+type toolDef struct {
+	Type     string `json:"type"`
+	Function struct {
+		Name string `json:"name"`
+	} `json:"function"`
 }
 
 type chatResponse struct {
@@ -123,11 +134,26 @@ func (s *server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	msg, finish := s.next(req.Messages)
+
+	// a real provider can only ask for a tool it was given, because it picks
+	// from this list. the mock picks from a hardcoded script instead, so it has
+	// to check itself: without this, renaming a tool in the registry makes the
+	// mock keep calling the old name and the agent answer "unknown tool" for
+	// the rest of the run, which looks like a model problem and is not one.
+	if name := toolName(msg); name != "" && !advertises(req.Tools, name) {
+		slog.Error("script drifted from the advertised tools", "tool", name, "advertised", len(req.Tools))
+		writeError(w, http.StatusBadRequest,
+			fmt.Sprintf("the script asked for tool %q, which this request did not advertise", name))
+		return
+	}
+
+	// after the check: a misconfigured script should fail at once rather than
+	// make the caller wait for an answer it is not going to get.
 	if s.delay > 0 {
 		time.Sleep(s.delay)
 	}
 
-	msg, finish := s.next(req.Messages)
 	slog.Info("reply", "finish_reason", finish, "tool", toolName(msg))
 
 	w.Header().Set("Content-Type", "application/json")
@@ -263,4 +289,28 @@ func toolName(m message) string {
 
 func rupees(paise int64) string {
 	return fmt.Sprintf("₹%d.%02d", paise/100, paise%100)
+}
+
+// advertises reports whether the caller offered this tool in its request.
+func advertises(defs []toolDef, name string) bool {
+	for _, d := range defs {
+		if d.Function.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// writeError answers in the shape an OpenAI-compatible provider uses, so the
+// agent's error handling meets the same thing here as it would against groq.
+func writeError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]string{
+			"message": msg,
+			"type":    "invalid_request_error",
+			"code":    "tool_not_found",
+		},
+	})
 }
