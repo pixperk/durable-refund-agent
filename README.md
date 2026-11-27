@@ -7,9 +7,10 @@ Go · Upstash Redis · QStash, with an Upstash Workflow comparison at the end.
 
 > **Status: under construction.** The engine is built in stages, each tagged
 > `stage-0` through `stage-7`, so you can check out any point in the story.
-> Stage 1 runs end to end: steps are memoized in memory, so a retry under the
-> same `run_id` resumes instead of refunding twice. Restart the process, or run
-> a second copy of it, and the memory is gone.
+> Stage 2 runs end to end: steps are memoized in Upstash Redis, so a retry under
+> the same `run_id` resumes after a restart, and on a different instance that
+> has never seen the run. Set `REDIS_URL` to get that; leave it unset and the
+> store is a map in one process, which is stage 1.
 
 ## What is here now
 
@@ -18,7 +19,7 @@ Go · Upstash Redis · QStash, with an Upstash Workflow comparison at the end.
 | `provider/` | A fake payment provider: an append-only ledger, plus the idempotency rules a real one enforces |
 | `llm/` | The chat-completions wire format. Knows nothing about tools, the database or the agent loop |
 | `tools/` | The five functions the agent can run: `get_order`, `list_charges`, `get_refund_policy`, `issue_refund`, `send_email` |
-| `justonce/` | The engine. `Step` memoizes a step against a `Store`; `MemoryStore` is the stage 1 implementation |
+| `justonce/` | The engine. `Step` memoizes a step against a `Store`; `MemoryStore` is stage 1, `RedisStore` is stage 2 |
 | `agent/` | The loop. The only package importing both `llm` and `tools` |
 | `cmd/provider/` | Serves the fake provider, with flags for each way it can misbehave |
 | `cmd/mockllm/` | A deterministic stand-in for a chat-completions API, so demos repeat exactly |
@@ -148,6 +149,76 @@ through with the ledger still positive and nothing notices. Turning it off is
 not rigging the demo; it is removing incidental protection so the actual
 problem is visible.
 
+## Stage 2: the same demo against Upstash Redis
+
+Get a database at [console.upstash.com/redis](https://console.upstash.com/redis),
+open **Connect → TCP**, and copy the connection string into `.env`:
+
+```
+REDIS_URL=rediss://default:YOUR_TOKEN@YOUR_ENDPOINT:YOUR_PORT
+```
+
+Two things that cost an hour each if you get them wrong. The scheme must be
+`rediss://`, because go-redis decides on TLS from the scheme alone and Upstash
+has TLS on permanently, so a `redis://` URL fails with an error that never
+mentions TLS. And **the token is the password**; there is no separate one, so it
+goes in the password position. Do not tick "Read-Only Token", or `Get` will work
+and `Set` will fail, which looks like the engine never memoizing anything.
+
+Nothing in Go reads a `.env` file by itself. Load it into the shell:
+
+```sh
+set -a; source .env; set +a
+./bin/agent --timeout 10s
+```
+
+```
+msg="step store ready" backend=redis addr=....upstash.io:6379 step_ttl=168h0m0s
+```
+
+Now run either break from the section above, killing the process or posting the
+retry to a second instance, and the run resumes instead of refunding twice:
+
+```
+msg="ticket ran out of time" req=4IJDGUEX run=act2 replayed=0 ran=8 took=10.001410667s
+msg="ticket done"            req=6RS34VDK run=act2 replayed=8 ran=3 took=4.339015291s
+```
+
+```
+{"id":"rf_1","kind":"refund","charge_id":"ch_2","amount_paise":150000}
+```
+
+One refund. The second attempt also *succeeds*, where stage 1's returned another
+`504`, and `tool-5-0` now holds `{"sent":true,...}`. Across every stage 1 run the
+customer was emailed zero times, because every attempt died in `llm-5`.
+
+### What it costs
+
+Measured against a real database: a **278ms** connection handshake once at boot,
+then about **32ms** per warm command. A replay of eight steps plus three new ones
+adds **374ms**, taking that second attempt from stage 1's `4.0039s` to `4.3782s`.
+
+That overhead matters for one reason. The first attempt now spends about 500ms in
+Redis, so the refund lands at roughly 8.5s against a ten second deadline instead
+of 8.0s. **Pick a region near you.** At 200ms per command the refund lands past
+the deadline and never happens, and the demo proves nothing. The `--delay 2s` and
+`--timeout 10s` pair was tuned against a zero-latency store.
+
+### Why the TTL is seven days
+
+`--step-ttl` defaults to 168h. It is chosen, not derived.
+
+The floor is how long a run may legitimately be suspended, and human approval
+gets a 24 hour window later in the series. It needs more headroom than that
+looks like, because **the TTL is per key and never refreshed**: a run does not
+expire as a unit, it erodes from the front, with `llm-1` dying 168 hours after
+`llm-1` was written whatever the run is doing at the time.
+
+The ceiling is not cost, it is contents. A step result is a verbatim copy of
+whatever the agent touched, including `{"sent":true,"to":"customer@example.com"}`,
+so the TTL is a **data retention window**. Seven days clears the floor and
+survives a weekend, so a run that broke on Friday is still inspectable on Monday.
+
 ## Running the tests
 
 ```sh
@@ -162,7 +233,22 @@ ok  	github.com/pixperk/durable-refund-agent/provider
 ok  	github.com/pixperk/durable-refund-agent/tools
 ```
 
-Everything runs with no network and no Upstash account, which is most of why
+That run tests `RedisStore` not at all, and says so: a build without the `redis`
+tag prints a skip naming what was left out, so a green fast suite cannot quietly
+hide the gap. To test against a real database:
+
+```sh
+set -a; source .env; set +a
+go test -tags=redis ./justonce/... -race -count=1
+```
+
+Fourteen tests, each with its own run id and its own cleanup, so they run in
+parallel against one database and leave nothing behind. The one that matters
+most is `TestAMissIsNotAnError`: go-redis reports a missing key as `redis.Nil`,
+and returning that as an error makes every first attempt look like a broken
+store, so the agent would refuse every ticket it had not seen before.
+
+Everything else runs with no network and no Upstash account, which is most of why
 `MemoryStore` exists. It outlives its own stage: from here on every engine and
 agent test uses it, so the suite keeps running on a plane and does not break
 when a token expires.
@@ -172,7 +258,7 @@ critical section covering an idempotency-key lookup *and* the append that
 follows it, and a test suite that does not run with `-race` is not exercising
 the concurrency it appears to.
 
-Three tests are pinned to current behaviour rather than to desired behaviour,
+Four tests are pinned to current behaviour rather than to desired behaviour,
 and are meant to change when the behaviour does:
 
 | Test | Why it exists |
@@ -180,6 +266,7 @@ and are meant to change when the behaviour does:
 | `tools.TestEveryRefundCallSendsADifferentKey` | The stage 0 bug. The key is generated inside the call, so two calls meaning one refund look like two refunds. Stage 3 derives it from the step instead, and this test has to be inverted then. |
 | `provider.TestNoProtectionsReproduceTheDoubleRefund` | Prints the ledger under `-v`, so the failure in the post can be reproduced from the test suite alone. |
 | `justonce.TestKeysCollideAcrossTheSeparator` | `key` joins `run_id` and the step name with a colon and escapes neither, so the engine cannot uniquely address a pair. What closes the hole is the handler validating `run_id` against `[A-Za-z0-9_-]{1,64}`, which is worth knowing before trusting the engine on its own. |
+| `justonce.TestSetOverwrites` | `Set` is a plain `SET`, so a second write to a finished step replaces it. Nothing does that today, because `Step` reads before it writes. Two attempts running at once could, and that is the run lock's job at stage 3. Revisit when the lock lands. |
 
 ## The shape it will take
 
@@ -207,7 +294,7 @@ reach Upstash, and for pointing the agent at a real model.
 | Variable | Purpose |
 |---|---|
 | `GROQ_API_KEY` | Read by `cmd/agent`. Never a flag, because a flag lands in shell history and in `ps` output |
-| `REDIS_URL` | Upstash Redis connection string |
+| `REDIS_URL` | Upstash Redis connection string, from Connect → TCP. Must be `rediss://`, and the console's Token is the password. Unset means the in-memory store |
 | `QSTASH_TOKEN` | Publishing token |
 | `QSTASH_CURRENT_SIGNING_KEY`, `QSTASH_NEXT_SIGNING_KEY` | Verifying `Upstash-Signature` on every endpoint QStash calls |
 | `PUBLIC_URL` | Where QStash reaches this service |
