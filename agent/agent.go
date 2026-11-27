@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/pixperk/durable-refund-agent/justonce"
 	"github.com/pixperk/durable-refund-agent/llm"
 	"github.com/pixperk/durable-refund-agent/tools"
 )
@@ -33,20 +34,32 @@ func New(c *llm.Client, reg *tools.Registry) *Agent {
 // The deadline belongs to the caller: Run sets no timeout of its own and
 // threads ctx into every model call and every tool call, so a handler that
 // gives up takes the whole loop with it.
-func (a *Agent) Run(ctx context.Context, ticket string) (string, error) {
+//
+// The run's identity belongs to the caller too. engine carries it, and a second
+// Run under the same run id replays whatever the first one finished instead of
+// doing it again. Pass a fresh engine per attempt and the same run id per retry.
+func (a *Agent) Run(ctx context.Context, engine *justonce.Ctx, ticket string) (string, error) {
 	msgs := []llm.Message{llm.System(SystemPrompt), llm.User(ticket)}
 	defs := defsFor(a.tools)
 
-	// replay depends on the same conversation producing the same next step, and
-	// the provider default is not zero.
+	// the provider default is not zero. this buys a reproducible demo, not
+	// correctness: a replayed step returns the stored response, so the model's
+	// determinism never enters into replay at all.
 	temp := 0.0
 
 	for turn := 1; turn <= maxTurns; turn++ {
-		resp, err := a.llm.Complete(ctx, llm.ChatRequest{
-			Messages:    msgs,
-			Tools:       defs,
-			Temperature: &temp,
-		})
+		// the name is the turn number and nothing else, because it has to come
+		// out identical on every attempt. a name carrying a clock reading, a
+		// random value or anything the model said never finds its own stored
+		// step, and the result is silent re-execution rather than an error.
+		resp, err := justonce.Step(ctx, engine, fmt.Sprintf("llm-%d", turn),
+			func() (llm.ChatResponse, error) {
+				return a.llm.Complete(ctx, llm.ChatRequest{
+					Messages:    msgs,
+					Tools:       defs,
+					Temperature: &temp,
+				})
+			})
 		if err != nil {
 			return "", fmt.Errorf("turn %d: %w", turn, err)
 		}
@@ -71,8 +84,11 @@ func (a *Agent) Run(ctx context.Context, ticket string) (string, error) {
 
 		// every tool call gets exactly one result, including the ones that go
 		// wrong. a call left unanswered breaks the next request.
-		for _, c := range reply.ToolCalls {
-			result, err := a.call(ctx, c)
+		for i, c := range reply.ToolCalls {
+			// turn alone is not enough. one reply can carry several calls, and
+			// they would all claim the same name.
+			result, err := justonce.Step(ctx, engine, fmt.Sprintf("tool-%d-%d", turn, i),
+				func() (string, error) { return a.call(ctx, c) })
 			if err != nil {
 				return "", fmt.Errorf("turn %d: %s: %w", turn, c.Function.Name, err)
 			}

@@ -1,9 +1,12 @@
 // Command agent serves the refund agent over HTTP.
 //
 // POST /tickets runs the whole loop inline, under a deadline that imitates a
-// serverless function's limit. Nothing is saved anywhere: if the deadline fires
-// mid-loop, the work done so far is gone and a client that retries starts the
-// loop again from the beginning.
+// serverless function's limit. Every step is memoized against the caller's
+// run_id, so a client that retries under the same id replays what finished and
+// resumes the rest.
+//
+// The store is a map in this process. Restart the agent, or run a second copy
+// of it, and a retry finds nothing to replay and does the whole run again.
 //
 // Run order for a demo is provider, mockllm, seed, then this.
 package main
@@ -26,6 +29,7 @@ import (
 	"crypto/rand"
 
 	"github.com/pixperk/durable-refund-agent/agent"
+	"github.com/pixperk/durable-refund-agent/justonce"
 	"github.com/pixperk/durable-refund-agent/llm"
 	"github.com/pixperk/durable-refund-agent/tools"
 
@@ -36,7 +40,10 @@ import (
 const maxBody = 64 << 10
 
 type server struct {
-	agent   *agent.Agent
+	agent *agent.Agent
+	// one store for the process. built per request it would memoize nothing,
+	// and the engine would look broken rather than merely not durable.
+	store   justonce.Store
 	timeout time.Duration
 }
 
@@ -82,6 +89,7 @@ func run() error {
 
 	s := &server{
 		agent:   agent.New(llm.NewClient(*llmURL, *model, apiKey), reg),
+		store:   justonce.NewMemoryStore(),
 		timeout: *timeout,
 	}
 
@@ -178,6 +186,7 @@ func openOrders(path string) (*sql.DB, error) {
 
 func (s *server) handleTicket(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		RunID   string `json:"run_id"`
 		Message string `json:"message"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
@@ -188,10 +197,17 @@ func (s *server) handleTicket(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message is required"})
 		return
 	}
+	if req.RunID == "" {
+		// the server cannot mint this. an id generated here would be new on
+		// every attempt, so a retry would be a fresh run and would redo
+		// everything, which is the failure the engine exists to stop.
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "run_id is required"})
+		return
+	}
 
-	// a per-request id for the log only. it is not a run id: nothing in this
-	// stage has an identity that outlives the request, which is the whole
-	// reason a retry cannot be recognised as one.
+	// reqID identifies this attempt, req.RunID identifies the work. two retries
+	// of one ticket carry the same run and different reqs, and that pair is what
+	// makes a replay legible in the log.
 	reqID := rand.Text()[:8]
 
 	// the deadline a serverless platform would impose. the agent sets none of
@@ -199,34 +215,45 @@ func (s *server) handleTicket(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
 
-	log := slog.With("req", reqID)
+	log := slog.With("req", reqID, "run", req.RunID)
 	log.Info("ticket received", "chars", len(req.Message))
 
+	// a fresh handle per attempt, the shared store behind it. the handle holds
+	// the step names this attempt has claimed; the store holds the results.
+	engine := justonce.New(req.RunID, s.store)
+
 	start := time.Now()
-	answer, err := s.agent.Run(ctx, req.Message)
+	answer, err := s.agent.Run(ctx, engine, req.Message)
 	took := time.Since(start)
+
+	replayed, ran := engine.Stats()
+	log = log.With("replayed", replayed, "ran", ran)
 
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		// everything the loop did before this moment has already happened in
-		// the provider and in the customer's inbox. none of it is recorded, and
-		// the reply the client was waiting for never arrives.
+		// what the loop did before this moment has already happened in the
+		// provider and in the customer's inbox. the difference from stage 0 is
+		// that it is now written down: retry under the same run and the steps
+		// below replay instead of happening twice.
 		log.Error("ticket ran out of time", "took", took, "err", err)
 		writeJSON(w, http.StatusGatewayTimeout, map[string]string{
 			"error": "the agent ran out of time",
 			"req":   reqID,
+			"run":   req.RunID,
 		})
 	case err != nil:
 		log.Error("ticket failed", "took", took, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error": err.Error(),
 			"req":   reqID,
+			"run":   req.RunID,
 		})
 	default:
 		log.Info("ticket done", "took", took)
 		writeJSON(w, http.StatusOK, map[string]string{
 			"answer": answer,
 			"req":    reqID,
+			"run":    req.RunID,
 		})
 	}
 }

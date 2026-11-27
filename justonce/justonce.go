@@ -23,6 +23,30 @@ type Ctx struct {
 
 	mu   sync.Mutex
 	seen map[string]bool
+
+	// what this invocation did, for the caller to log. the engine's whole
+	// claim is that replayed is large on a retry, so it is worth counting.
+	replayed int
+	ran      int
+}
+
+// Stats reports what this invocation did rather than what the run did: a
+// replayed step is one this attempt did not have to repeat.
+func (c *Ctx) Stats() (replayed, ran int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.replayed, c.ran
+}
+
+func (c *Ctx) count(replayed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if replayed {
+		c.replayed++
+		return
+	}
+	c.ran++
 }
 
 func New(runID string, s Store) *Ctx {
@@ -48,6 +72,7 @@ func Step[T any](ctx context.Context, c *Ctx, name string, fn func() (T, error))
 		if err := json.Unmarshal(raw, &result); err != nil {
 			return zero, fmt.Errorf("justonce: run %s step %s: stored result is corrupt: %w", c.RunID, name, err)
 		}
+		c.count(true)
 		return result, nil
 	}
 
@@ -55,6 +80,9 @@ func Step[T any](ctx context.Context, c *Ctx, name string, fn func() (T, error))
 	if err != nil {
 		return zero, err
 	}
+	// counted here, not after the save: the work has happened by now, and
+	// whether it got written down is a different question.
+	c.count(false)
 
 	saved, err := json.Marshal(out)
 	if err != nil {

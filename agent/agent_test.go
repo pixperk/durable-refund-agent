@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/pixperk/durable-refund-agent/justonce"
 	"github.com/pixperk/durable-refund-agent/llm"
 	"github.com/pixperk/durable-refund-agent/tools"
 )
@@ -151,7 +152,7 @@ func TestRunCallsAToolThenAnswers(t *testing.T) {
 		answers(t, "refunded the duplicate charge."),
 	}, spy.tool())
 
-	got, err := a.Run(context.Background(), "i was charged twice for order #4512")
+	got, err := a.Run(context.Background(), fresh(t), "i was charged twice for order #4512")
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -175,7 +176,7 @@ func TestTheAssistantMessageLandsBeforeTheToolResult(t *testing.T) {
 		answers(t, "done."),
 	}, spy.tool())
 
-	if _, err := a.Run(context.Background(), "ticket"); err != nil {
+	if _, err := a.Run(context.Background(), fresh(t), "ticket"); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -210,7 +211,7 @@ func TestEveryToolCallGetsExactlyOneResult(t *testing.T) {
 		answers(t, "done."),
 	}, one.tool(), two.tool())
 
-	if _, err := a.Run(context.Background(), "ticket"); err != nil {
+	if _, err := a.Run(context.Background(), fresh(t), "ticket"); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -236,7 +237,7 @@ func TestAnUnknownToolIsAnsweredRatherThanFatal(t *testing.T) {
 		answers(t, "i could not do that."),
 	}, spy.tool())
 
-	got, err := a.Run(context.Background(), "ticket")
+	got, err := a.Run(context.Background(), fresh(t), "ticket")
 	if err != nil {
 		t.Fatalf("Run aborted on an unknown tool name: %v", err)
 	}
@@ -278,7 +279,7 @@ func TestAReplyWithContentAndToolCallsIsNotFinal(t *testing.T) {
 
 	a, model := newAgent(t, []string{withBoth, answers(t, "done.")}, spy.tool())
 
-	got, err := a.Run(context.Background(), "ticket")
+	got, err := a.Run(context.Background(), fresh(t), "ticket")
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -306,7 +307,7 @@ func TestRunGivesUpAtMaxTurns(t *testing.T) {
 		asksFor(t, call("call_1", "list_charges", `{"order_id":"4512"}`)),
 	}, spy.tool())
 
-	_, err := a.Run(context.Background(), "ticket")
+	_, err := a.Run(context.Background(), fresh(t), "ticket")
 	if err == nil {
 		t.Fatal("Run never gave up")
 	}
@@ -328,7 +329,7 @@ func TestAResponseWithNoChoicesIsAnError(t *testing.T) {
 	// not an http error, so nothing in the llm client catches it.
 	a, _ := newAgent(t, []string{`{"id":"x","choices":[]}`}, (&spyTool{name: "get_order"}).tool())
 
-	_, err := a.Run(context.Background(), "ticket")
+	_, err := a.Run(context.Background(), fresh(t), "ticket")
 	if err == nil {
 		t.Fatal("Run accepted a response with no choices")
 	}
@@ -351,7 +352,7 @@ func TestAToolErrorAbortsTheRun(t *testing.T) {
 		answers(t, "should never be reached"),
 	}, spy.tool())
 
-	_, err := a.Run(context.Background(), "ticket")
+	_, err := a.Run(context.Background(), fresh(t), "ticket")
 	if err == nil {
 		t.Fatal("Run continued after a tool returned an error")
 	}
@@ -379,7 +380,7 @@ func TestAnEmptyToolResultIsAnError(t *testing.T) {
 		asksFor(t, call("call_1", "get_order", `{"order_id":"4512"}`)),
 	}, spy.tool())
 
-	_, err := a.Run(context.Background(), "ticket")
+	_, err := a.Run(context.Background(), fresh(t), "ticket")
 	if err == nil {
 		t.Fatal("Run accepted an empty tool result")
 	}
@@ -400,7 +401,7 @@ func TestEmptyArgumentsBecomeAnEmptyObject(t *testing.T) {
 		answers(t, "done."),
 	}, spy.tool())
 
-	if _, err := a.Run(context.Background(), "ticket"); err != nil {
+	if _, err := a.Run(context.Background(), fresh(t), "ticket"); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if len(spy.args) != 1 || spy.args[0] != `{}` {
@@ -416,7 +417,7 @@ func TestTheRequestCarriesThePromptTheToolsAndZeroTemperature(t *testing.T) {
 
 	a, model := newAgent(t, []string{answers(t, "done.")}, one.tool(), two.tool())
 
-	if _, err := a.Run(context.Background(), "i was charged twice"); err != nil {
+	if _, err := a.Run(context.Background(), fresh(t), "i was charged twice"); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -453,7 +454,7 @@ func TestTheModelIsNeverSentAToolsImplementation(t *testing.T) {
 	spy := &spyTool{name: "get_order", result: `{"id":"4512"}`}
 	a, model := newAgent(t, []string{answers(t, "done.")}, spy.tool())
 
-	if _, err := a.Run(context.Background(), "ticket"); err != nil {
+	if _, err := a.Run(context.Background(), fresh(t), "ticket"); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -493,7 +494,7 @@ func TestRunDoesNotCallTheModelOnADeadContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if _, err := a.Run(ctx, "ticket"); err == nil {
+	if _, err := a.Run(ctx, fresh(t), "ticket"); err == nil {
 		t.Fatal("Run succeeded on a cancelled context")
 	}
 	if n := model.count(); n != 0 {
@@ -528,5 +529,263 @@ func TestLastTool(t *testing.T) {
 				t.Errorf("lastTool = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// fresh is one invocation of a brand new run: nothing is stored, so every step
+// executes. Tests that care about replay build two handles over one store
+// instead, which is what a retry actually looks like.
+func fresh(t *testing.T) *justonce.Ctx {
+	t.Helper()
+	return justonce.New("run-"+t.Name(), justonce.NewMemoryStore())
+}
+
+// --- replay ---------------------------------------------------------------
+//
+// These are the tests the engine was added for. They all turn on one thing: a
+// retry is a new Ctx over the same store, carrying the same run id.
+
+// TestASecondAttemptReplaysTheWholeRun is the purest form of the claim. A run
+// that finished, retried, calls nothing at all and answers identically.
+func TestASecondAttemptReplaysTheWholeRun(t *testing.T) {
+	t.Parallel()
+
+	spy := &spyTool{name: "get_order", result: `{"id":"4512","amount_paise":150000}`}
+	a, model := newAgent(t, []string{
+		asksFor(t, call("c1", "get_order", `{"order_id":"4512"}`)),
+		answers(t, "refunded the duplicate charge"),
+	}, spy.tool())
+
+	store := justonce.NewMemoryStore()
+	ctx := context.Background()
+
+	want, err := a.Run(ctx, justonce.New("r1", store), "i was charged twice for order 4512")
+	if err != nil {
+		t.Fatalf("first attempt: %v", err)
+	}
+	if model.count() != 2 || len(spy.args) != 1 {
+		t.Fatalf("first attempt made %d model calls and %d tool calls, want 2 and 1", model.count(), len(spy.args))
+	}
+
+	second := justonce.New("r1", store)
+	got, err := a.Run(ctx, second, "i was charged twice for order 4512")
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+
+	if model.count() != 2 {
+		t.Errorf("the model was called %d times across both attempts, want 2: the retry did work again", model.count())
+	}
+	if len(spy.args) != 1 {
+		t.Errorf("the tool ran %d times across both attempts, want 1: this is the double refund", len(spy.args))
+	}
+	if got != want {
+		t.Errorf("replayed answer %q, want %q", got, want)
+	}
+	if replayed, ran := second.Stats(); replayed != 3 || ran != 0 {
+		t.Errorf("Stats() = (%d replayed, %d ran), want (3, 0)", replayed, ran)
+	}
+}
+
+// TestARetryResumesWhereItStopped is the demo. The first attempt dies with the
+// tool already done, and the second picks up from there rather than repeating
+// the side effect.
+func TestARetryResumesWhereItStopped(t *testing.T) {
+	t.Parallel()
+
+	refunds := 0
+	flaky := tools.Tool{
+		Name:        "issue_refund",
+		Description: "refund a charge",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{},"required":[]}`),
+		Run: func(ctx context.Context, args json.RawMessage) (string, error) {
+			refunds++
+			return `{"id":"rf_1","status":"succeeded"}`, nil
+		},
+	}
+	sender := &spyTool{name: "send_email", err: errors.New("smtp refused the connection")}
+
+	a, model := newAgent(t, []string{
+		asksFor(t, call("c1", "issue_refund", `{"charge_id":"ch_2"}`)),
+		asksFor(t, call("c2", "send_email", `{"to":"customer@example.com"}`)),
+		answers(t, "refunded and emailed"),
+	}, flaky, sender.tool())
+
+	store := justonce.NewMemoryStore()
+	ctx := context.Background()
+
+	// attempt one: the refund lands, the email fails, the run dies.
+	if _, err := a.Run(ctx, justonce.New("r1", store), "ticket"); err == nil {
+		t.Fatal("the first attempt reported success")
+	}
+	if refunds != 1 {
+		t.Fatalf("the refund ran %d times on the first attempt, want 1", refunds)
+	}
+
+	// attempt two: the email works. the refund must not happen again.
+	sender.err = nil
+	sender.result = `{"sent":true}`
+
+	second := justonce.New("r1", store)
+	if _, err := a.Run(ctx, second, "ticket"); err != nil {
+		t.Fatalf("second attempt: %v", err)
+	}
+
+	if refunds != 1 {
+		t.Errorf("the refund ran %d times across both attempts, want 1: stage 0's bug is back", refunds)
+	}
+	// llm-1, tool-1-0 and llm-2 were already stored; the email and the final
+	// model call are the new work.
+	if replayed, ran := second.Stats(); replayed != 3 || ran != 2 {
+		t.Errorf("Stats() = (%d replayed, %d ran), want (3, 2)", replayed, ran)
+	}
+	// two on the first attempt, one on the second: the third is the only model
+	// call the first attempt never reached.
+	if model.count() != 3 {
+		t.Errorf("the model was called %d times in total, want 3", model.count())
+	}
+}
+
+// TestAReplayedRunRebuildsTheSameConversation is the determinism contract seen
+// from the model's side. The step names only line up because the replayed
+// history is identical, so a divergence here is the thing that breaks replay.
+func TestAReplayedRunRebuildsTheSameConversation(t *testing.T) {
+	t.Parallel()
+
+	script := []string{
+		asksFor(t, call("c1", "issue_refund", `{"charge_id":"ch_2"}`)),
+		asksFor(t, call("c2", "send_email", `{"to":"customer@example.com"}`)),
+		answers(t, "refunded and emailed"),
+	}
+	refund := func() tools.Tool {
+		return tools.Tool{
+			Name:        "issue_refund",
+			Description: "refund a charge",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{},"required":[]}`),
+			Run: func(context.Context, json.RawMessage) (string, error) {
+				return `{"id":"rf_1","status":"succeeded"}`, nil
+			},
+		}
+	}
+	ctx := context.Background()
+
+	// the interrupted run: the email fails, the run dies, and the retry
+	// rebuilds everything before it from the store.
+	interrupted := &spyTool{name: "send_email", err: errors.New("smtp refused")}
+	a, aModel := newAgent(t, script, refund(), interrupted.tool())
+
+	store := justonce.NewMemoryStore()
+	if _, err := a.Run(ctx, justonce.New("r1", store), "ticket"); err == nil {
+		t.Fatal("the first attempt reported success")
+	}
+	interrupted.err = nil
+	interrupted.result = `{"sent":true}`
+	if _, err := a.Run(ctx, justonce.New("r1", store), "ticket"); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+
+	// the same work with nothing going wrong, as a separate agent so the
+	// scripts do not share a position.
+	clean := &spyTool{name: "send_email", result: `{"sent":true}`}
+	b, bModel := newAgent(t, script, refund(), clean.tool())
+	if _, err := b.Run(ctx, justonce.New("r1", justonce.NewMemoryStore()), "ticket"); err != nil {
+		t.Fatalf("clean run: %v", err)
+	}
+
+	// the final model call of each: one assembled from replayed steps, one
+	// assembled as it happened. byte-identical, or replay is a different
+	// conversation wearing the same step names.
+	got, want := aModel.rawBody(t, 3), bModel.rawBody(t, 3)
+	if got != want {
+		t.Errorf("a run rebuilt from stored steps sent a different conversation\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// TestRunsWithDifferentIDsDoNotShareSteps guards the obvious catastrophe: two
+// tickets sharing a process must not replay each other's refunds.
+func TestRunsWithDifferentIDsDoNotShareSteps(t *testing.T) {
+	t.Parallel()
+
+	spy := &spyTool{name: "get_order", result: `{"id":"4512"}`}
+	// two turns per run, and the fake repeats its last entry once the script
+	// runs out, so a two-entry script would answer the second run immediately.
+	a, _ := newAgent(t, []string{
+		asksFor(t, call("c1", "get_order", `{"order_id":"4512"}`)),
+		answers(t, "done"),
+		asksFor(t, call("c1", "get_order", `{"order_id":"4512"}`)),
+		answers(t, "done"),
+	}, spy.tool())
+
+	store := justonce.NewMemoryStore()
+	ctx := context.Background()
+
+	for _, run := range []string{"r1", "r2"} {
+		if _, err := a.Run(ctx, justonce.New(run, store), "ticket"); err != nil {
+			t.Fatalf("run %s: %v", run, err)
+		}
+	}
+
+	if len(spy.args) != 2 {
+		t.Errorf("the tool ran %d times for two separate runs, want 2", len(spy.args))
+	}
+}
+
+// TestAFailedToolIsNotMemoized keeps a transient provider failure from becoming
+// a permanent one. The engine stores results, not attempts.
+func TestAFailedToolIsNotMemoized(t *testing.T) {
+	t.Parallel()
+
+	spy := &spyTool{name: "get_order", err: errors.New("provider timed out")}
+	a, _ := newAgent(t, []string{
+		asksFor(t, call("c1", "get_order", `{"order_id":"4512"}`)),
+		answers(t, "done"),
+	}, spy.tool())
+
+	store := justonce.NewMemoryStore()
+	ctx := context.Background()
+
+	if _, err := a.Run(ctx, justonce.New("r1", store), "ticket"); err == nil {
+		t.Fatal("the first attempt reported success")
+	}
+
+	spy.err = nil
+	spy.result = `{"id":"4512"}`
+	if _, err := a.Run(ctx, justonce.New("r1", store), "ticket"); err != nil {
+		t.Fatalf("second attempt: %v", err)
+	}
+	if len(spy.args) != 2 {
+		t.Errorf("the tool ran %d times, want 2: a failure was replayed as a result", len(spy.args))
+	}
+}
+
+// TestAnUnknownToolIsMemoized is the other side of that. The refusal is a
+// result, not a failure, and the replayed conversation has to contain it or the
+// model sees a different history and may choose differently.
+func TestAnUnknownToolIsMemoized(t *testing.T) {
+	t.Parallel()
+
+	spy := &spyTool{name: "get_order", result: `{"id":"4512"}`}
+	a, model := newAgent(t, []string{
+		asksFor(t, call("c1", "refund_everything", `{}`)),
+		answers(t, "i cannot do that"),
+	}, spy.tool())
+
+	store := justonce.NewMemoryStore()
+	ctx := context.Background()
+
+	if _, err := a.Run(ctx, justonce.New("r1", store), "ticket"); err != nil {
+		t.Fatalf("first attempt: %v", err)
+	}
+	before := model.count()
+
+	second := justonce.New("r1", store)
+	if _, err := a.Run(ctx, second, "ticket"); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if model.count() != before {
+		t.Errorf("the model was called again on the replay (%d then %d)", before, model.count())
+	}
+	if replayed, ran := second.Stats(); ran != 0 {
+		t.Errorf("Stats() = (%d, %d), want nothing re-run", replayed, ran)
 	}
 }
