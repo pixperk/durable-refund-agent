@@ -5,8 +5,10 @@
 // run_id, so a client that retries under the same id replays what finished and
 // resumes the rest.
 //
-// The store is a map in this process. Restart the agent, or run a second copy
-// of it, and a retry finds nothing to replay and does the whole run again.
+// Set REDIS_URL and the steps go to Upstash Redis, so a restart or a second
+// instance replays them. Leave it unset and the store is a map in this
+// process, which is stage 1: a restart or a second copy finds nothing to
+// replay and does the whole run again.
 //
 // Run order for a demo is provider, mockllm, seed, then this.
 package main
@@ -71,6 +73,8 @@ func run() error {
 		model    = flag.String("model", "mock", "model name to send; openai/gpt-oss-20b against groq")
 		timeout  = flag.Duration("timeout", 10*time.Second,
 			"deadline for one ticket, imitating a serverless limit")
+		stepTTL = flag.Duration("step-ttl", justonce.DefaultTTL,
+			"how long a step result lives in redis; must exceed the longest a run can take")
 	)
 	flag.Parse()
 
@@ -95,9 +99,18 @@ func run() error {
 		tools.SendEmail(slog.Default()),
 	)
 
+	// the url comes from the environment for the same reason as the api key: a
+	// flag lands in shell history and in ps output, and this one carries the
+	// token that is also the password.
+	store, closeStore, err := openStore(context.Background(), os.Getenv("REDIS_URL"), *stepTTL)
+	if err != nil {
+		return err
+	}
+	defer closeStore()
+
 	s := &server{
 		agent:   agent.New(llm.NewClient(*llmURL, *model, apiKey), reg),
-		store:   justonce.NewMemoryStore(),
+		store:   store,
 		timeout: *timeout,
 	}
 
@@ -277,4 +290,30 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// openStore picks the step store from the environment and proves it works
+// before the server starts accepting tickets.
+//
+// No url means the in-memory store. That keeps every demo runnable with no
+// Upstash account, which is the whole reason MemoryStore still exists, but it
+// also means a deploy that loses REDIS_URL starts successfully and silently
+// stops being durable. The warning is the only thing standing between those
+// two cases, so it is loud on purpose.
+func openStore(ctx context.Context, url string, ttl time.Duration) (justonce.Store, func(), error) {
+	if url == "" {
+		slog.Warn("REDIS_URL is not set: using the in-memory store",
+			"consequence", "a restart or a second instance loses every run in flight")
+		return justonce.NewMemoryStore(), func() {}, nil
+	}
+
+	rdb, err := justonce.OpenRedis(ctx, url)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Options().Addr is host:port. the url itself is never logged, because the
+	// token is in it.
+	slog.Info("step store ready", "backend", "redis", "addr", rdb.Options().Addr, "step_ttl", ttl)
+	return justonce.NewRedisStore(rdb, ttl), func() { _ = rdb.Close() }, nil
 }
