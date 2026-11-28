@@ -8,7 +8,9 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/pixperk/durable-refund-agent/justonce"
 	"github.com/pixperk/durable-refund-agent/llm"
@@ -18,7 +20,7 @@ import (
 // maxTurns caps a model that will not stop asking. Without it, a model stuck in
 // a loop runs until something else stops it, and in production that is the bill
 // rather than an error.
-const maxTurns = 10
+const maxTurns = 30
 
 type Agent struct {
 	llm   *llm.Client
@@ -54,22 +56,33 @@ func (a *Agent) Run(ctx context.Context, engine *justonce.Ctx, ticket string) (s
 		// step, and the result is silent re-execution rather than an error.
 		resp, err := justonce.Step(ctx, engine, fmt.Sprintf("llm-%d", turn),
 			func() (llm.ChatResponse, error) {
-				return a.llm.Complete(ctx, llm.ChatRequest{
+				resp, err := a.llm.Complete(ctx, llm.ChatRequest{
 					Messages:    msgs,
 					Tools:       defs,
 					Temperature: &temp,
 				})
+				if err != nil {
+					return llm.ChatResponse{}, err
+				}
+
+				// Validated here, inside the step, and not after it. Step
+				// writes whatever fn returns, and a written step is permanent:
+				// memoize a reply that cannot be acted on and every retry
+				// replays it, so the run is stuck for as long as the result
+				// lives in the store. Returning an error instead writes
+				// nothing, and the next round genuinely asks again.
+				if err := usable(resp); err != nil {
+					return llm.ChatResponse{}, err
+				}
+				return resp, nil
 			})
 		if err != nil {
 			return "", fmt.Errorf("turn %d: %w", turn, err)
 		}
 
-		reply, ok := resp.Reply()
-		if !ok {
-			// no choices is not an http error, so nothing upstream caught it.
-			// acting on the zero Message would put an empty role in the history.
-			return "", fmt.Errorf("turn %d: the model returned no choices", turn)
-		}
+		// safe after usable: it is the same check, and this is the value it
+		// already passed.
+		reply, _ := resp.Reply()
 
 		// the assistant message lands before the results that answer it. a tool
 		// message with no preceding tool_calls is a malformed conversation, and
@@ -98,6 +111,31 @@ func (a *Agent) Run(ctx context.Context, engine *justonce.Ctx, ticket string) (s
 	}
 
 	return "", fmt.Errorf("gave up after %d turns, last called %s", maxTurns, lastTool(msgs))
+}
+
+// usable reports whether a response is one the loop can act on.
+//
+// It is called inside the step rather than after it, and that placement is the
+// whole point. Step writes whatever fn returns, and a written step is
+// permanent: a reply that cannot be acted on, once memoized, is replayed by
+// every retry and every later round, so the run is stuck for as long as the
+// result lives in the store. Returning an error instead writes nothing.
+//
+// A reply carrying neither tool calls nor content is the case that made this
+// necessary. The loop reads "no tool calls" as "this is the final answer", so
+// an empty one ends the run reporting success with nothing done, and the
+// ticket closes with the customer still owed the money.
+func usable(resp llm.ChatResponse) error {
+	reply, ok := resp.Reply()
+	switch {
+	case !ok:
+		// no choices is not an http error, so nothing upstream caught it.
+		// acting on the zero Message would put an empty role in the history.
+		return errors.New("the model returned no choices")
+	case len(reply.ToolCalls) == 0 && strings.TrimSpace(reply.Content) == "":
+		return errors.New("the model returned an empty reply")
+	}
+	return nil
 }
 
 // call runs one tool. A name the registry does not know is the model's mistake

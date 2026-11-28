@@ -3,6 +3,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,107 @@ import (
 	"net/url"
 	"strings"
 )
+
+// ledgerEntry is one row of the provider's ledger, as much of it as the
+// surplus arithmetic needs.
+type ledgerEntry struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	OrderID     string `json:"order_id"`
+	ChargeID    string `json:"charge_id"`
+	AmountPaise int64  `json:"amount_paise"`
+}
+
+// refuseBeyondSurplus decides whether a refund is one the merchant owes.
+//
+// The rule is arithmetic that nobody had written down before: an order charged
+// three times for an item worth one of those charges has two charges of
+// surplus, and the third refund is the business paying for its own bug twice.
+//
+// It returns ok=false along with a refusal for the model to read. A refusal
+// rather than an error on purpose: the model asked for something it is not
+// allowed to have, and it can choose a smaller amount or a different charge.
+func (p *ProviderClient) refuseBeyondSurplus(ctx context.Context, orders *sql.DB, orderID, chargeID string, want int64) (string, bool, error) {
+	var owed int64
+	err := orders.QueryRowContext(ctx, `SELECT amount_paise FROM orders WHERE id = ?`, orderID).Scan(&owed)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		out, rerr := refusal("no order %s exists, so nothing about it can be refunded", orderID)
+		return out, false, rerr
+	case err != nil:
+		return "", false, fmt.Errorf("issue_refund: reading order %s: %w", orderID, err)
+	}
+
+	entries, err := p.ledgerFor(ctx, orderID)
+	if err != nil {
+		return "", false, err
+	}
+
+	var charged, refunded int64
+	var chargeFound bool
+	for _, e := range entries {
+		switch e.Kind {
+		case "charge":
+			charged += e.AmountPaise
+			if e.ID == chargeID {
+				chargeFound = true
+			}
+		case "refund":
+			refunded += e.AmountPaise
+		}
+	}
+
+	if !chargeFound {
+		out, rerr := refusal("charge %s is not on order %s", chargeID, orderID)
+		return out, false, rerr
+	}
+
+	surplus := charged - owed - refunded
+	if want <= surplus {
+		return "", true, nil
+	}
+
+	// A repeat of this exact charge and amount may be our own earlier attempt
+	// whose step was never recorded, and refusing it would leave the money
+	// moved and the run believing it was not. Let it through: the provider
+	// holds the idempotency key and answers with the original. If it is not a
+	// replay, the provider's own per-charge guard stops it, because a charge
+	// can never be refunded beyond what it was charged.
+	for _, e := range entries {
+		if e.Kind == "refund" && e.ChargeID == chargeID && e.AmountPaise == want {
+			return "", true, nil
+		}
+	}
+
+	out, rerr := refusal(
+		"order %s was charged %d paise and is worth %d, and %d has already been refunded, "+
+			"so only %d paise of surplus is refundable and %d was asked for",
+		orderID, charged, owed, refunded, max(surplus, 0), want)
+	return out, false, rerr
+}
+
+// ledgerFor reads every entry the provider holds for an order.
+func (p *ProviderClient) ledgerFor(ctx context.Context, orderID string) ([]ledgerEntry, error) {
+	u := p.BaseURL + "/charges?order_id=" + url.QueryEscape(orderID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, fmt.Errorf("issue_refund: building charges request: %w", err)
+	}
+
+	status, body, err := p.do(req)
+	if err != nil {
+		return nil, fmt.Errorf("issue_refund: reading charges for %s: %w", orderID, err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("issue_refund: charges for %s returned %d: %s", orderID, status, body)
+	}
+
+	var entries []ledgerEntry
+	if err := json.Unmarshal(body, &entries); err != nil {
+		return nil, fmt.Errorf("issue_refund: decoding charges for %s: %w", orderID, err)
+	}
+	return entries, nil
+}
 
 // a provider response bigger than this is not a ledger.
 const maxProviderResponse = 1 << 20
@@ -91,15 +193,24 @@ func ListCharges(p *ProviderClient) Tool {
 
 // IssueRefund refunds one charge. The result is the provider's refund entry,
 // passed through unchanged.
-func IssueRefund(p *ProviderClient) Tool {
+//
+// It takes the orders database as well as the provider, because the question
+// "is this refund legitimate" cannot be answered from either one alone. The
+// provider knows what was charged. The orders table knows what the customer
+// owes. Only the difference between the two says which charges are surplus,
+// and before this tool joined them, nothing in the system could tell a
+// duplicate charge from the one the customer actually has to pay.
+func IssueRefund(p *ProviderClient, orders *sql.DB) Tool {
 	return Tool{
 		Name: "issue_refund",
 		Description: "Refund one charge. amount_paise is in paise, so 1500 rupees is 150000. " +
-			"The charge must exist and the amount must not exceed what is still refundable.",
-		Parameters: json.RawMessage(`{"type":"object","properties":{"charge_id":{"type":"string","description":"the charge to refund, for example ch_2"},"amount_paise":{"type":"integer","description":"how much to refund, in paise, so 1500 rupees is 150000"}},"required":["charge_id","amount_paise"]}`),
+			"Only the surplus on an order can be refunded: what was charged, less what the order is worth, " +
+			"less what has already been refunded.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"order_id":{"type":"string","description":"the order the charge belongs to, for example 4512"},"charge_id":{"type":"string","description":"the charge to refund, for example ch_2"},"amount_paise":{"type":"integer","description":"how much to refund, in paise, so 1500 rupees is 150000"}},"required":["order_id","charge_id","amount_paise"]}`),
 
 		Run: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var a struct {
+				OrderID     string `json:"order_id"`
 				ChargeID    string `json:"charge_id"`
 				AmountPaise int64  `json:"amount_paise"`
 			}
@@ -109,10 +220,26 @@ func IssueRefund(p *ProviderClient) Tool {
 			switch {
 			case a.ChargeID == "":
 				return "", errors.New("issue_refund: charge_id is required")
+			case a.OrderID == "":
+				return refusal("order_id is required: it is what says how much of this order is surplus")
 			case a.AmountPaise <= 0:
 				// a zero here is usually the model omitting the field. telling
 				// it so is more useful than failing the run.
 				return refusal("amount_paise must be positive, got %d", a.AmountPaise)
+			}
+
+			// before the lookup: a missing step key is a wiring mistake, and a
+			// mistake that costs a database read and an http call to notice is
+			// a mistake that gets noticed late.
+			key, ok := StepKeyFrom(ctx)
+			if !ok {
+				return "", errors.New("issue_refund: no step key in context")
+			}
+
+			if out, allowed, err := p.refuseBeyondSurplus(ctx, orders, a.OrderID, a.ChargeID, a.AmountPaise); err != nil {
+				return "", err
+			} else if !allowed {
+				return out, nil
 			}
 
 			body, err := json.Marshal(struct {
@@ -127,11 +254,6 @@ func IssueRefund(p *ProviderClient) Tool {
 				p.BaseURL+"/refunds", bytes.NewReader(body))
 			if err != nil {
 				return "", fmt.Errorf("issue_refund: building request: %w", err)
-			}
-
-			key, ok := StepKeyFrom(ctx)
-			if !ok {
-				return "", errors.New("issue_refund: no step key in context")
 			}
 
 			req.Header.Set("Content-Type", "application/json")

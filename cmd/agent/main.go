@@ -154,7 +154,10 @@ func run() error {
 		tools.GetOrder(db),
 		tools.ListCharges(prov),
 		tools.GetRefundPolicy(),
-		tools.IssueRefund(prov),
+		// the orders database as well as the provider: the surplus on an order
+		// is what was charged less what the order is worth, and no single
+		// service holds both halves of that.
+		tools.IssueRefund(prov, db),
 		// send_email now has a downstream that deduplicates, exactly as
 		// issue_refund does, so it carries the same kind of key.
 		tools.SendEmail(slog.Default(), tools.NewMailerClient(*mailerURL, nil)),

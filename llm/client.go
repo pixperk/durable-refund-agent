@@ -63,6 +63,16 @@ func (c *Client) Complete(ctx context.Context, req ChatRequest) (ChatResponse, e
 		return ChatResponse{}, fmt.Errorf("reading response from %s: %w", url, err)
 	}
 
+	// 429 before the general error path: a rate limit is the one non-2xx that
+	// does not mean the request was wrong, and the caller has to be able to
+	// tell it apart without reading the message.
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return ChatResponse{}, &RateLimitError{
+			RetryAfter: retryAfter(resp.Header),
+			Body:       string(bytes.TrimSpace(raw)),
+		}
+	}
+
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		// Groq returns 400 with a failed_generation field naming exactly what
 		// the model got wrong and what arguments it attempted. Dropping the

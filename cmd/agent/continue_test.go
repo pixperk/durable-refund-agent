@@ -69,6 +69,77 @@ func TestARoundThatRunsOutOfTimePublishesTheNextOne(t *testing.T) {
 	}
 }
 
+// TestARateLimitedRoundIsNotAFailure is the distinction that saves the run.
+//
+// A 429 means the request was fine and the account is out of tokens for the
+// window. Reporting it as a failure spends one of QStash's four deliveries on
+// a wait, and three of those dead letter a run that never failed at anything.
+func TestARateLimitedRoundIsNotAFailure(t *testing.T) {
+	t.Parallel()
+
+	s, _, pub := newTestServer(t, serverOpts{
+		model: modelOpts{rateLimit: 12 * time.Second},
+	})
+	seedTicket(t, s, "run_limited", "i was charged twice for order A-1001")
+
+	rec := httptest.NewRecorder()
+	s.handleContinue(rec, signedContinue(t, "run_limited"))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: a rate limit is not a delivery failure: %s", rec.Code, rec.Body)
+	}
+	if got := decodeBody(t, rec)["status"]; !strings.Contains(got, "rate limited") {
+		t.Errorf("status = %q, want it to say rate limited", got)
+	}
+	if got := pub.published(); len(got) != 1 || got[0] != "run_limited" {
+		t.Errorf("published %v, want one continue for run_limited", got)
+	}
+}
+
+// TestARateLimitedRoundWaitsAsLongAsItWasAsked covers the half that makes the
+// retry useful. Publishing immediately would arrive inside the same window and
+// be refused again.
+func TestARateLimitedRoundWaitsAsLongAsItWasAsked(t *testing.T) {
+	t.Parallel()
+
+	s, _, pub := newTestServer(t, serverOpts{
+		model: modelOpts{rateLimit: 12 * time.Second},
+	})
+	seedTicket(t, s, "run_limited", "i was charged twice for order A-1001")
+
+	rec := httptest.NewRecorder()
+	s.handleContinue(rec, signedContinue(t, "run_limited"))
+
+	delays := pub.delays()
+	if len(delays) != 1 {
+		t.Fatalf("published %d messages, want 1", len(delays))
+	}
+	if delays[0] != 12*time.Second {
+		t.Errorf("asked for a %s delay, want the 12s the provider asked for", delays[0])
+	}
+}
+
+// TestADeadlineStillPublishesImmediately guards the other arm: only a rate
+// limit delays, because waiting after an ordinary round would make every run
+// slower for no reason.
+func TestADeadlineStillPublishesImmediately(t *testing.T) {
+	t.Parallel()
+
+	s, _, pub := newTestServer(t, serverOpts{
+		timeout: 100 * time.Millisecond,
+		model:   modelOpts{delay: 5 * time.Second},
+	})
+	seedTicket(t, s, "run_slow", "i was charged twice for order A-1001")
+
+	rec := httptest.NewRecorder()
+	s.handleContinue(rec, signedContinue(t, "run_slow"))
+
+	delays := pub.delays()
+	if len(delays) != 1 || delays[0] != 0 {
+		t.Errorf("delays = %v, want a single immediate publish", delays)
+	}
+}
+
 // TestAFailedPublishAfterARoundIsRetryable is the one case where a stopped run
 // depends on QStash trying again: nothing else is going to publish.
 func TestAFailedPublishAfterARoundIsRetryable(t *testing.T) {

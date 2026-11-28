@@ -2,7 +2,9 @@ package tools
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -71,6 +73,56 @@ func newProvStub(t *testing.T, status int, body string) (*ProviderClient, *provS
 	t.Cleanup(srv.Close)
 
 	return NewProviderClient(srv.URL, nil), s
+}
+
+// newRefundStub is the stub for the refund tests.
+//
+// Every refund now begins with a surplus lookup, and that lookup is plumbing
+// these tests do not assert on. It is answered and deliberately not recorded,
+// so an index into the recorded calls still means "the nth refund" and the
+// assertions below keep saying what they always said.
+func newRefundStub(t *testing.T, status int, body string) (*ProviderClient, *provStub) {
+	t.Helper()
+
+	s := &provStub{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, ledgerJSON)
+			return
+		}
+
+		raw, _ := io.ReadAll(r.Body)
+
+		s.mu.Lock()
+		s.hits++
+		s.paths = append(s.paths, r.URL.Path)
+		s.queries = append(s.queries, r.URL.Query().Get("order_id"))
+		s.bodies = append(s.bodies, string(raw))
+		s.keys = append(s.keys, r.Header.Get("Idempotency-Key"))
+		s.mu.Unlock()
+
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+
+	return NewProviderClient(srv.URL, nil), s
+}
+
+// ordersWorth adds an order to the shared fixture, so a test can set up an
+// order whose value makes a particular number of charges surplus.
+func ordersWorth(t *testing.T, db *sql.DB, id string, paise int64) *sql.DB {
+	t.Helper()
+
+	if _, err := db.Exec(
+		`INSERT INTO orders (id, user_email, item, amount_paise, status, created_at)
+		 VALUES (?, 'customer@example.com', 'laptop stand', ?, 'paid', '2026-11-28T00:00:00Z')`,
+		id, paise); err != nil {
+		t.Fatalf("inserting order %s: %v", id, err)
+	}
+	return db
 }
 
 func mustArgs(t *testing.T, v any) json.RawMessage {
@@ -167,10 +219,10 @@ func stepCtx(key string) context.Context { return WithStepKey(context.Background
 func TestIssueRefundSendsAnIdempotencyKey(t *testing.T) {
 	t.Parallel()
 
-	p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1","kind":"refund","amount_paise":150000}`)
+	p, s := newRefundStub(t, http.StatusCreated, `{"id":"rf_1","kind":"refund","amount_paise":150000}`)
 
-	if _, err := IssueRefund(p).Run(stepCtx("run_42:tool-4-0"),
-		json.RawMessage(`{"charge_id":"ch_2","amount_paise":150000}`)); err != nil {
+	if _, err := IssueRefund(p, newOrdersDB(t)).Run(stepCtx("run_42:tool-4-0"),
+		json.RawMessage(`{"order_id":"4512","charge_id":"ch_2","amount_paise":150000}`)); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -191,14 +243,14 @@ func TestIssueRefundSendsAnIdempotencyKey(t *testing.T) {
 func TestEveryRefundCallForOneStepSendsTheSameKey(t *testing.T) {
 	t.Parallel()
 
-	p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1"}`)
-	tl := IssueRefund(p)
+	p, s := newRefundStub(t, http.StatusCreated, `{"id":"rf_1"}`)
+	tl := IssueRefund(p, newOrdersDB(t))
 
 	// two separate Run calls for one step: what a retried run does after the
 	// first attempt moved the money and failed to record it.
 	for range 2 {
 		if _, err := tl.Run(stepCtx("run_42:tool-4-0"),
-			json.RawMessage(`{"charge_id":"ch_2","amount_paise":150000}`)); err != nil {
+			json.RawMessage(`{"order_id":"4512","charge_id":"ch_2","amount_paise":150000}`)); err != nil {
 			t.Fatalf("Run: %v", err)
 		}
 	}
@@ -215,13 +267,13 @@ func TestEveryRefundCallForOneStepSendsTheSameKey(t *testing.T) {
 func TestDifferentStepsSendDifferentKeys(t *testing.T) {
 	t.Parallel()
 
-	p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1"}`)
-	tl := IssueRefund(p)
+	p, s := newRefundStub(t, http.StatusCreated, `{"id":"rf_1"}`)
+	tl := IssueRefund(p, newOrdersDB(t))
 
 	// same charge, same amount, two steps of one run.
 	for _, step := range []string{"run_42:tool-4-0", "run_42:tool-4-1"} {
 		if _, err := tl.Run(stepCtx(step),
-			json.RawMessage(`{"charge_id":"ch_2","amount_paise":75000}`)); err != nil {
+			json.RawMessage(`{"order_id":"4512","charge_id":"ch_2","amount_paise":75000}`)); err != nil {
 			t.Fatalf("Run %s: %v", step, err)
 		}
 	}
@@ -237,12 +289,12 @@ func TestDifferentStepsSendDifferentKeys(t *testing.T) {
 func TestRunsDoNotShareARefundKey(t *testing.T) {
 	t.Parallel()
 
-	p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1"}`)
-	tl := IssueRefund(p)
+	p, s := newRefundStub(t, http.StatusCreated, `{"id":"rf_1"}`)
+	tl := IssueRefund(p, newOrdersDB(t))
 
 	for _, run := range []string{"run_42:tool-4-0", "run_43:tool-4-0"} {
 		if _, err := tl.Run(stepCtx(run),
-			json.RawMessage(`{"charge_id":"ch_2","amount_paise":150000}`)); err != nil {
+			json.RawMessage(`{"order_id":"4512","charge_id":"ch_2","amount_paise":150000}`)); err != nil {
 			t.Fatalf("Run %s: %v", run, err)
 		}
 	}
@@ -259,10 +311,10 @@ func TestRunsDoNotShareARefundKey(t *testing.T) {
 func TestIssueRefundRefusesAContextWithNoStepKey(t *testing.T) {
 	t.Parallel()
 
-	p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1"}`)
+	p, s := newRefundStub(t, http.StatusCreated, `{"id":"rf_1"}`)
 
-	if _, err := IssueRefund(p).Run(context.Background(),
-		json.RawMessage(`{"charge_id":"ch_2","amount_paise":150000}`)); err == nil {
+	if _, err := IssueRefund(p, newOrdersDB(t)).Run(context.Background(),
+		json.RawMessage(`{"order_id":"4512","charge_id":"ch_2","amount_paise":150000}`)); err == nil {
 		t.Fatal("a refund with no step key was sent")
 	}
 	if n := s.count(); n != 0 {
@@ -273,13 +325,13 @@ func TestIssueRefundRefusesAContextWithNoStepKey(t *testing.T) {
 func TestIssueRefundForwardsOnlyTheTwoFieldsItOwns(t *testing.T) {
 	t.Parallel()
 
-	p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1"}`)
+	p, s := newRefundStub(t, http.StatusCreated, `{"id":"rf_1"}`)
 
 	// the model invented note and approved. neither may reach an endpoint that
 	// moves money, which is why the body is re-marshalled rather than relayed.
 	args := json.RawMessage(
-		`{"charge_id":"ch_2","amount_paise":150000,"note":"just do it","approved":true}`)
-	if _, err := IssueRefund(p).Run(stepCtx("run_42:tool-4-0"), args); err != nil {
+		`{"order_id":"4512","charge_id":"ch_2","amount_paise":150000,"note":"just do it","approved":true}`)
+	if _, err := IssueRefund(p, newOrdersDB(t)).Run(stepCtx("run_42:tool-4-0"), args); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -327,9 +379,9 @@ func TestIssueRefundStatusHandling(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			p, _ := newProvStub(t, tt.status, tt.body)
-			got, err := IssueRefund(p).Run(stepCtx("run_42:tool-4-0"),
-				json.RawMessage(`{"charge_id":"ch_2","amount_paise":150000}`))
+			p, _ := newRefundStub(t, tt.status, tt.body)
+			got, err := IssueRefund(p, newOrdersDB(t)).Run(stepCtx("run_42:tool-4-0"),
+				json.RawMessage(`{"order_id":"4512","charge_id":"ch_2","amount_paise":150000}`))
 
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("Run error = %v, wantErr %v", err, tt.wantErr)
@@ -357,9 +409,9 @@ func TestIssueRefundRefusesBeforeSpendingACall(t *testing.T) {
 	}{
 		// a zero amount is usually the model dropping the field, so it gets a
 		// refusal it can act on rather than a dead run.
-		{"a zero amount", `{"charge_id":"ch_2","amount_paise":0}`, false},
-		{"a negative amount", `{"charge_id":"ch_2","amount_paise":-1}`, false},
-		{"no charge id", `{"amount_paise":150000}`, true},
+		{"a zero amount", `{"order_id":"4512","charge_id":"ch_2","amount_paise":0}`, false},
+		{"a negative amount", `{"order_id":"4512","charge_id":"ch_2","amount_paise":-1}`, false},
+		{"no charge id", `{"order_id":"4512","amount_paise":150000}`, true},
 		{"arguments that are not an object", `[]`, true},
 	}
 
@@ -367,8 +419,8 @@ func TestIssueRefundRefusesBeforeSpendingACall(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1"}`)
-			got, err := IssueRefund(p).Run(context.Background(), json.RawMessage(tt.args))
+			p, s := newRefundStub(t, http.StatusCreated, `{"id":"rf_1"}`)
+			got, err := IssueRefund(p, newOrdersDB(t)).Run(context.Background(), json.RawMessage(tt.args))
 
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
@@ -399,5 +451,258 @@ func TestProviderClientTrimsATrailingSlash(t *testing.T) {
 	}
 	if p.HTTP.Timeout != 0 {
 		t.Errorf("HTTP.Timeout = %s, want 0", p.HTTP.Timeout)
+	}
+}
+
+// tripleChargedLedger is the run that produced the bug this guard exists for:
+// order 7004, worth one charge of 129900, charged three times. Two of those
+// are surplus and the third is the customer's actual payment.
+// ledgerRows splits a ledger literal back into the rows the stub appends to.
+func ledgerRows(t *testing.T, ledger string) []string {
+	t.Helper()
+
+	var raw []json.RawMessage
+	if err := json.Unmarshal([]byte(ledger), &raw); err != nil {
+		t.Fatalf("the test ledger is not json: %v", err)
+	}
+	rows := make([]string, 0, len(raw))
+	for _, r := range raw {
+		rows = append(rows, string(r))
+	}
+	return rows
+}
+
+// newSurplusStub serves a ledger that grows, the way the real one does: a
+// refund that gets past the guard is appended, so the next call sees it. That
+// is what makes the third attempt in the test below meet the same state the
+// third attempt met in production.
+func newSurplusStub(t *testing.T, entries []string) (*ProviderClient, *provStub) {
+	t.Helper()
+
+	s := &provStub{}
+	var mu sync.Mutex
+	ledger := append([]string(nil), entries...)
+	next := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.Method == http.MethodGet {
+			mu.Lock()
+			body := "[" + strings.Join(ledger, ",") + "]"
+			mu.Unlock()
+			_, _ = io.WriteString(w, body)
+			return
+		}
+
+		raw, _ := io.ReadAll(r.Body)
+
+		var req struct {
+			ChargeID    string `json:"charge_id"`
+			AmountPaise int64  `json:"amount_paise"`
+		}
+		_ = json.Unmarshal(raw, &req)
+
+		mu.Lock()
+		next++
+		id := fmt.Sprintf("rf_%d", next)
+		ledger = append(ledger, fmt.Sprintf(
+			`{"id":%q,"kind":"refund","charge_id":%q,"amount_paise":%d}`,
+			id, req.ChargeID, req.AmountPaise))
+		mu.Unlock()
+
+		s.mu.Lock()
+		s.hits++
+		s.bodies = append(s.bodies, string(raw))
+		s.mu.Unlock()
+
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"kind":"refund"}`, id))
+	}))
+	t.Cleanup(srv.Close)
+
+	return NewProviderClient(srv.URL, nil), s
+}
+
+// TestOnlyTheSurplusOnAnOrderIsRefundable is the bug, reproduced and stopped.
+//
+// A real run refunded all three charges on a triple-charged order: the
+// customer kept the item and got every rupee back. Each refund was its own
+// step with its own idempotency key, so the engine executed each exactly once
+// and nothing below could tell that the third was the payment itself.
+func TestOnlyTheSurplusOnAnOrderIsRefundable(t *testing.T) {
+	t.Parallel()
+
+	p, s := newSurplusStub(t, []string{
+		`{"id":"ch_5","kind":"charge","order_id":"7004","amount_paise":129900}`,
+		`{"id":"ch_6","kind":"charge","order_id":"7004","amount_paise":129900}`,
+		`{"id":"ch_7","kind":"charge","order_id":"7004","amount_paise":129900}`,
+	})
+	tl := IssueRefund(p, ordersWorth(t, newOrdersDB(t), "7004", 129900))
+
+	// exactly what the model asked for on the run that went wrong: one refund
+	// per charge, each a separate step.
+	var refused int
+	for i, charge := range []string{"ch_5", "ch_6", "ch_7"} {
+		args := fmt.Sprintf(`{"order_id":"7004","charge_id":%q,"amount_paise":129900}`, charge)
+
+		got, err := tl.Run(stepCtx(fmt.Sprintf("run_1:tool-%d-0", i)), json.RawMessage(args))
+		if err != nil {
+			t.Fatalf("refunding %s: %v", charge, err)
+		}
+		if strings.Contains(got, `"error"`) {
+			refused++
+		}
+	}
+
+	if refused != 1 {
+		t.Errorf("%d of the three refunds were refused, want exactly 1", refused)
+	}
+	// the number that matters: the customer paid for one laptop stand and
+	// keeps the money for one laptop stand.
+	if n := s.count(); n != 2 {
+		t.Errorf("%d refunds reached the provider, want 2: the order is worth one of the three charges", n)
+	}
+}
+
+// TestARefundBeyondTheSurplusIsRefused is the same rule stated against a
+// ledger that already carries the refunds, which is what the provider actually
+// returns by the time the third call is made.
+func TestARefundBeyondTheSurplusIsRefused(t *testing.T) {
+	t.Parallel()
+
+	// two of the three charges have already been refunded, so nothing is left.
+	ledger := `[{"id":"ch_5","kind":"charge","order_id":"7004","amount_paise":129900},` +
+		`{"id":"ch_6","kind":"charge","order_id":"7004","amount_paise":129900},` +
+		`{"id":"ch_7","kind":"charge","order_id":"7004","amount_paise":129900},` +
+		`{"id":"rf_2","kind":"refund","order_id":"7004","charge_id":"ch_5","amount_paise":129900},` +
+		`{"id":"rf_3","kind":"refund","order_id":"7004","charge_id":"ch_6","amount_paise":129900}]`
+
+	p, s := newSurplusStub(t, ledgerRows(t, ledger))
+	tl := IssueRefund(p, ordersWorth(t, newOrdersDB(t), "7004", 129900))
+
+	got, err := tl.Run(stepCtx("run_1:tool-3-0"),
+		json.RawMessage(`{"order_id":"7004","charge_id":"ch_7","amount_paise":129900}`))
+	if err != nil {
+		t.Fatalf("Run returned an error rather than a refusal: %v", err)
+	}
+	if !strings.Contains(got, `"error"`) {
+		t.Fatalf("the third refund was allowed: %s", got)
+	}
+	// the refusal carries the arithmetic, so the model can see why rather than
+	// trying the same thing with a different charge.
+	for _, want := range []string{"389700", "129900", "259800"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("refusal %q does not mention %s", got, want)
+		}
+	}
+	if n := s.count(); n != 0 {
+		t.Errorf("provider saw %d refunds, want 0: the refusal came too late", n)
+	}
+}
+
+// TestAPartialRefundWithinTheSurplusIsAllowed guards against the guard being
+// too strict. Two legitimate partial refunds of one duplicate are still two
+// refunds, and the rule is about the total, not the count.
+func TestAPartialRefundWithinTheSurplusIsAllowed(t *testing.T) {
+	t.Parallel()
+
+	ledger := `[{"id":"ch_1","kind":"charge","order_id":"4512","amount_paise":150000},` +
+		`{"id":"ch_2","kind":"charge","order_id":"4512","amount_paise":150000},` +
+		`{"id":"rf_1","kind":"refund","order_id":"4512","charge_id":"ch_2","amount_paise":50000}]`
+
+	p, s := newSurplusStub(t, ledgerRows(t, ledger))
+	tl := IssueRefund(p, newOrdersDB(t))
+
+	got, err := tl.Run(stepCtx("run_1:tool-4-1"),
+		json.RawMessage(`{"order_id":"4512","charge_id":"ch_2","amount_paise":100000}`))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if strings.Contains(got, `"error"`) {
+		t.Fatalf("the rest of a surplus was refused: %s", got)
+	}
+	if n := s.count(); n != 1 {
+		t.Errorf("provider saw %d refunds, want 1", n)
+	}
+}
+
+// TestARepeatOfOurOwnRefundIsLetThrough is the interaction that would
+// otherwise turn this guard into a money bug of its own.
+//
+// A refund can land and the step never be recorded, and the retry carries the
+// same idempotency key. If the guard counted that refund and refused the
+// retry, the money would have moved and the run would believe it had not. It
+// is let through because the provider holds the key and answers with the
+// original, and because a charge can never be refunded past what it was
+// charged, so a repeat that is not a replay is stopped there instead.
+func TestARepeatOfOurOwnRefundIsLetThrough(t *testing.T) {
+	t.Parallel()
+
+	// the whole surplus is already refunded, and it was refunded against the
+	// very charge and amount being asked for again.
+	ledger := `[{"id":"ch_1","kind":"charge","order_id":"4512","amount_paise":150000},` +
+		`{"id":"ch_2","kind":"charge","order_id":"4512","amount_paise":150000},` +
+		`{"id":"rf_1","kind":"refund","order_id":"4512","charge_id":"ch_2","amount_paise":150000}]`
+
+	p, s := newSurplusStub(t, ledgerRows(t, ledger))
+	tl := IssueRefund(p, newOrdersDB(t))
+
+	got, err := tl.Run(stepCtx("run_1:tool-4-0"),
+		json.RawMessage(`{"order_id":"4512","charge_id":"ch_2","amount_paise":150000}`))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if strings.Contains(got, `"error"`) {
+		t.Fatalf("a retry of our own refund was refused: the money moved and the run thinks it did not: %s", got)
+	}
+	if n := s.count(); n != 1 {
+		t.Errorf("provider saw %d refunds, want 1: the retry never reached the idempotency key", n)
+	}
+}
+
+func TestARefundIsRefusedWhenTheOrderOrChargeDoesNotMatch(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		why, args, mentions string
+	}{
+		{
+			why:      "an order that does not exist",
+			args:     `{"order_id":"9999","charge_id":"ch_2","amount_paise":150000}`,
+			mentions: "9999",
+		},
+		{
+			why:      "a charge that is not on the order",
+			args:     `{"order_id":"4512","charge_id":"ch_99","amount_paise":150000}`,
+			mentions: "ch_99",
+		},
+		{
+			why:      "no order id at all, so the surplus cannot be worked out",
+			args:     `{"charge_id":"ch_2","amount_paise":150000}`,
+			mentions: "order_id",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.why, func(t *testing.T) {
+			t.Parallel()
+
+			p, s := newSurplusStub(t, ledgerRows(t, ledgerJSON))
+			got, err := IssueRefund(p, newOrdersDB(t)).Run(stepCtx("run_1:tool-4-0"), json.RawMessage(tt.args))
+
+			if err != nil {
+				t.Fatalf("Run returned an error rather than a refusal: %v", err)
+			}
+			if !strings.Contains(got, `"error"`) {
+				t.Fatalf("result = %q, want a refusal", got)
+			}
+			if !strings.Contains(got, tt.mentions) {
+				t.Errorf("refusal %q does not mention %q", got, tt.mentions)
+			}
+			if n := s.count(); n != 0 {
+				t.Errorf("provider saw %d refunds, want 0", n)
+			}
+		})
 	}
 }

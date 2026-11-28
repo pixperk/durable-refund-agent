@@ -10,7 +10,14 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/pixperk/durable-refund-agent/llm"
 )
+
+// rateLimitWait is the fallback when a provider says it is rate limited but
+// does not say for how long. Long enough to clear a per-minute window, since
+// that is the budget an agent loop actually exhausts.
+const rateLimitWait = 30 * time.Second
 
 // qstashRetries is the delivery budget: one attempt plus this many retries, and
 // then the message is dead lettered. It is QStash's default, and it is named
@@ -100,10 +107,43 @@ func (s *server) handleContinue(w http.ResponseWriter, r *http.Request) {
 			"run":   msg.RunID,
 		})
 
+	case errors.Is(err, llm.ErrRateLimited):
+		// not a failure, and the distinction is worth money. The request was
+		// well formed and the model is healthy; the account is out of tokens
+		// for this minute. Answering 5xx would spend one of QStash's four
+		// deliveries on a wait, and three waits in a row dead letter a run
+		// that never failed at anything.
+		//
+		// The message published here carries its own fresh budget, so turning
+		// a rate limit into a publish does not just avoid burning a delivery,
+		// it resets the count.
+		wait := rateLimitWait
+		var limited *llm.RateLimitError
+		if errors.As(err, &limited) && limited.RetryAfter > 0 {
+			wait = limited.RetryAfter
+		}
+
+		messageID, perr := s.queue.pub.publishContinue(msg.RunID, wait)
+		if perr != nil {
+			log.Error("rate limited and could not publish the next round", "err", perr)
+			writeJSON(w, http.StatusBadGateway, map[string]string{
+				"error": "could not continue the run",
+				"req":   reqID,
+				"run":   msg.RunID,
+			})
+			return
+		}
+		log.Warn("rate limited, continuing after a delay", "wait", wait, "msg", messageID, "err", err)
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status": "rate limited, continuing",
+			"req":    reqID,
+			"run":    msg.RunID,
+		})
+
 	case errors.Is(err, context.DeadlineExceeded):
 		// the round ended, the run did not. the steps that finished are in the
 		// store, so the next round replays them and carries on from there.
-		messageID, perr := s.queue.pub.publishContinue(msg.RunID)
+		messageID, perr := s.queue.pub.publishContinue(msg.RunID, 0)
 		if perr != nil {
 			// now a retry is worth having: nothing else is going to publish,
 			// so without QStash trying again the run stops here.

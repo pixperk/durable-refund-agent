@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -311,7 +312,9 @@ func TestRunGivesUpAtMaxTurns(t *testing.T) {
 	if err == nil {
 		t.Fatal("Run never gave up")
 	}
-	if !strings.Contains(err.Error(), "10 turns") {
+	// written against the constant, not a literal: the cap is a tuning knob and
+	// a test that pins it to a number fails every time someone turns it.
+	if !strings.Contains(err.Error(), fmt.Sprintf("%d turns", maxTurns)) {
 		t.Errorf("error %q does not say how many turns it allowed", err)
 	}
 	// naming the last tool is what tells you which loop it was stuck in.
@@ -838,5 +841,100 @@ func TestTheStepKeyReachesTheTool(t *testing.T) {
 
 	if want := "r1:tool-1-0,r1:tool-1-1"; got != want {
 		t.Errorf("tool saw %q, want %q", got, want)
+	}
+}
+
+// TestAnEmptyReplyIsNotAnAnswer is the bug a real run hit: the model returned
+// {"role":"assistant"} with no tool calls and no content, the loop read "no
+// tool calls" as "this is the final answer", and the run reported success
+// having refunded nothing.
+func TestAnEmptyReplyIsNotAnAnswer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct{ why, reply string }{
+		{"a message with only a role", `{"id":"x","choices":[{"message":{"role":"assistant"},"finish_reason":"stop"}]}`},
+		{"empty content", `{"id":"x","choices":[{"message":{"role":"assistant","content":""}}]}`},
+		{"content that is only whitespace", `{"id":"x","choices":[{"message":{"role":"assistant","content":"  \n "}}]}`},
+		{"no choices at all", `{"id":"x","choices":[]}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.why, func(t *testing.T) {
+			t.Parallel()
+
+			a, _ := newAgent(t, []string{tt.reply}, (&spyTool{name: "get_order"}).tool())
+
+			answer, err := a.Run(context.Background(), fresh(t), "ticket")
+			if err == nil {
+				t.Fatalf("Run reported success with answer %q", answer)
+			}
+		})
+	}
+}
+
+// TestAnEmptyReplyIsNotRecorded is the half that decides whether the run can
+// ever recover.
+//
+// Step writes whatever its function returns, and a written step is permanent.
+// If the empty reply is memoized, every retry replays it and the run is stuck
+// for as long as the result lives in the store. Validating inside the step
+// leaves nothing behind, so the next attempt genuinely asks again.
+func TestAnEmptyReplyIsNotRecorded(t *testing.T) {
+	t.Parallel()
+
+	store := justonce.NewMemoryStore()
+	a, _ := newAgent(t, []string{
+		`{"id":"x","choices":[{"message":{"role":"assistant"},"finish_reason":"stop"}]}`,
+	}, (&spyTool{name: "get_order"}).tool())
+
+	if _, err := a.Run(context.Background(), justonce.New("run_empty", store), "ticket"); err == nil {
+		t.Fatal("Run reported success on an empty reply")
+	}
+
+	steps, err := store.Steps(context.Background(), "run_empty")
+	if err != nil {
+		t.Fatalf("Steps: %v", err)
+	}
+	if _, recorded := steps["llm-1"]; recorded {
+		t.Error("the empty reply was written to the store: every retry would replay it and the run could never recover")
+	}
+}
+
+// TestAReplyWithContentAndNoToolCallsIsTheAnswer guards against the check
+// being too eager. The ordinary end of a run looks exactly like the bug except
+// that there is something in it.
+func TestAReplyWithContentAndNoToolCallsIsTheAnswer(t *testing.T) {
+	t.Parallel()
+
+	a, _ := newAgent(t, []string{
+		`{"id":"x","choices":[{"message":{"role":"assistant","content":"refunded the duplicate."}}]}`,
+	}, (&spyTool{name: "get_order"}).tool())
+
+	answer, err := a.Run(context.Background(), fresh(t), "ticket")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if answer != "refunded the duplicate." {
+		t.Errorf("answer = %q, want the model's reply", answer)
+	}
+}
+
+// TestAToolCallWithNoContentIsStillUsable is the other false positive worth
+// guarding: a reply that asks for a tool carries no content at all, and
+// refusing it would stop every run at turn one.
+func TestAToolCallWithNoContentIsStillUsable(t *testing.T) {
+	t.Parallel()
+
+	spy := &spyTool{name: "get_order", result: `{"id":"4512"}`}
+	a, _ := newAgent(t, []string{
+		asksFor(t, call("call_1", "get_order", `{"order_id":"4512"}`)),
+		`{"id":"x","choices":[{"message":{"role":"assistant","content":"done."}}]}`,
+	}, spy.tool())
+
+	if _, err := a.Run(context.Background(), fresh(t), "ticket"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(spy.args) != 1 {
+		t.Errorf("the tool was called %d times, want 1", len(spy.args))
 	}
 }

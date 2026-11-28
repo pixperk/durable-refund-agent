@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,7 +23,11 @@ import (
 // an sdk whose own README says experimental, and so a test can watch a round
 // that ran out of time publish its successor without a qstash account.
 type publisher interface {
-	publishContinue(runID string) (messageID string, err error)
+	// publishContinue publishes the next round. A wait of zero asks for
+	// delivery as soon as QStash can manage it; anything else becomes
+	// Upstash-Delay, which is how a round that was told to come back later
+	// does so without anything staying awake in the meantime.
+	publishContinue(runID string, wait time.Duration) (messageID string, err error)
 }
 
 // verifier proves a request came from QStash. *qstash.Receiver satisfies it.
@@ -67,21 +73,39 @@ type runPublisher struct {
 	roundTimeout time.Duration
 }
 
-func (p *runPublisher) publishContinue(runID string) (string, error) {
-	res, err := p.q.PublishJSON(qstash.PublishJSONOptions{
+func (p *runPublisher) publishContinue(runID string, wait time.Duration) (string, error) {
+	opts := qstash.PublishJSONOptions{
 		Url: p.continueURL,
 		// the run id and nothing else. the ticket text stays in the step store,
 		// so a round reads it from there and no round depends on what some
 		// earlier publisher remembered to put in a message body.
-		Body: map[string]any{"run_id": runID},
-		// the format is <value><unit>, s, m or h. a go duration string is not
-		// accepted, so this is built rather than printed with %s.
-		Timeout: fmt.Sprintf("%ds", int((p.roundTimeout + publishSlack).Seconds())),
-	})
+		Body:    map[string]any{"run_id": runID},
+		Timeout: upstashSeconds(p.roundTimeout + publishSlack),
+	}
+	if wait > 0 {
+		// Upstash-Delay: the queue holds the message and nothing of ours is
+		// awake while it waits. A sleep here would do the same job while
+		// holding an invocation, a connection and the run lock.
+		opts.Delay = upstashSeconds(wait)
+	}
+
+	res, err := p.q.PublishJSON(opts)
 	if err != nil {
 		return "", fmt.Errorf("publishing continue for run %s: %w", runID, err)
 	}
 	return res.MessageId, nil
+}
+
+// upstashSeconds renders a duration the way Upstash-Delay and Upstash-Timeout
+// want it: <value><unit>. A Go duration string is not accepted, and the value
+// rounds up, because rounding a wait down means arriving inside the window you
+// were asked to wait out.
+func upstashSeconds(d time.Duration) string {
+	seconds := int(math.Ceil(d.Seconds()))
+	if seconds < 1 {
+		seconds = 1
+	}
+	return strconv.Itoa(seconds) + "s"
 }
 
 // openQueue builds the QStash seam from the environment, or reports that it is
@@ -231,7 +255,7 @@ func (s *server) enqueueTicket(w http.ResponseWriter, r *http.Request, log *slog
 		return
 	}
 
-	messageID, err := s.queue.pub.publishContinue(req.RunID)
+	messageID, err := s.queue.pub.publishContinue(req.RunID, 0)
 	if err != nil {
 		// nothing has happened in the world yet, so this one fails loudly. the
 		// client can post the same run id again and the ticket step replays.

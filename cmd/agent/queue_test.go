@@ -76,7 +76,7 @@ func TestPublishContinueCarriesTheRunIDAndNothingElse(t *testing.T) {
 	rec := newPublishRecorder(t, http.StatusOK)
 	p := newTestPublisher(t, rec, 10*time.Second)
 
-	messageID, err := p.publishContinue("run_42")
+	messageID, err := p.publishContinue("run_42", 0)
 	if err != nil {
 		t.Fatalf("publishContinue: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestPublishContinueBoundsTheRoundQStashWaitsFor(t *testing.T) {
 	rec := newPublishRecorder(t, http.StatusOK)
 	p := newTestPublisher(t, rec, 10*time.Second)
 
-	if _, err := p.publishContinue("run_42"); err != nil {
+	if _, err := p.publishContinue("run_42", 0); err != nil {
 		t.Fatalf("publishContinue: %v", err)
 	}
 
@@ -129,7 +129,7 @@ func TestPublishContinueReportsARejection(t *testing.T) {
 	rec := newPublishRecorder(t, http.StatusUnauthorized)
 	p := newTestPublisher(t, rec, 10*time.Second)
 
-	messageID, err := p.publishContinue("run_42")
+	messageID, err := p.publishContinue("run_42", 0)
 	if err == nil {
 		t.Fatalf("a rejected publish returned %q and no error", messageID)
 	}
@@ -156,7 +156,7 @@ func TestQSTASHURLOverridesTheCodeIsTheTrap(t *testing.T) {
 		roundTimeout: time.Second,
 	}
 
-	if _, err := p.publishContinue("run_42"); err != nil {
+	if _, err := p.publishContinue("run_42", 0); err != nil {
 		t.Fatalf("publishContinue: %v", err)
 	}
 	if rec.gotBody == "" {

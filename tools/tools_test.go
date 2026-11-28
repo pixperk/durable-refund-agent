@@ -104,7 +104,7 @@ func TestEverySchemaIsWellFormed(t *testing.T) {
 		GetOrder(nil),
 		ListCharges(NewProviderClient("http://127.0.0.1:1", nil)),
 		GetRefundPolicy(),
-		IssueRefund(NewProviderClient("http://127.0.0.1:1", nil)),
+		IssueRefund(NewProviderClient("http://127.0.0.1:1", nil), nil),
 		SendEmail(nil, NewMailerClient("http://127.0.0.1:1", nil)),
 	)
 

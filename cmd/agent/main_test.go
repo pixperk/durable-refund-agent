@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -53,6 +54,10 @@ type modelOpts struct {
 	// delay stalls the reply. Longer than the server's timeout, it is how a
 	// round is made to run out of time with no sleep in the test itself.
 	delay time.Duration
+
+	// rateLimit, when set, answers 429 and asks for this much of a wait, the
+	// way a provider that has run out of tokens for the minute does.
+	rateLimit time.Duration
 }
 
 func newFakeModel(t *testing.T, o modelOpts) *fakeModel {
@@ -78,6 +83,14 @@ func newFakeModel(t *testing.T, o modelOpts) *fakeModel {
 				// the deadline rather than as slow as the delay.
 				return
 			}
+		}
+		if o.rateLimit > 0 {
+			// the header, not the message: the handler must not have to read
+			// prose to learn how long to wait.
+			w.Header().Set("Retry-After", strconv.Itoa(int(o.rateLimit.Seconds())))
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"Rate limit reached for model","code":"rate_limit_exceeded"}}`)
+			return
 		}
 		if o.status != 0 && o.status != http.StatusOK {
 			w.WriteHeader(o.status)
@@ -106,14 +119,16 @@ func (m *fakeModel) count() int {
 	return m.hits
 }
 
-// fakePublisher records what would have been published.
+// fakePublisher records what would have been published, and how long each
+// message was asked to wait.
 type fakePublisher struct {
-	mu   sync.Mutex
-	runs []string
-	err  error
+	mu    sync.Mutex
+	runs  []string
+	waits []time.Duration
+	err   error
 }
 
-func (f *fakePublisher) publishContinue(runID string) (string, error) {
+func (f *fakePublisher) publishContinue(runID string, wait time.Duration) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -121,6 +136,7 @@ func (f *fakePublisher) publishContinue(runID string) (string, error) {
 		return "", f.err
 	}
 	f.runs = append(f.runs, runID)
+	f.waits = append(f.waits, wait)
 	return "msg_" + runID, nil
 }
 
@@ -128,6 +144,13 @@ func (f *fakePublisher) published() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.runs...)
+}
+
+// delays returns the wait asked for on each publish, in order.
+func (f *fakePublisher) delays() []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Duration(nil), f.waits...)
 }
 
 type serverOpts struct {
