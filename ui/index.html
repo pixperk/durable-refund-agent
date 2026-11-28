@@ -11,6 +11,9 @@
      Both fall back to system faces, so the page still reads with no network. -->
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400..700&family=Archivo:wdth,wght@100..125,500..800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/assets/style.css">
+<!-- inline, so the browser's automatic request for one does not 404 against
+     the agent on every page load. -->
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' fill='%232563ff'/></svg>">
 </head>
 <body>
 
@@ -19,6 +22,10 @@
     <span class="mark"></span>
     <span class="wordmark">justonce</span>
   </a>
+  <nav class="tabs-top" id="nav">
+    <a href="/" data-nav="runs">Runs</a>
+    <a href="/orders" data-nav="orders" id="nav-orders" hidden>Orders</a>
+  </nav>
   <nav class="crumbs" id="crumbs"></nav>
   <div class="live" id="live" title="polling every second">
     <span class="dot"></span><span id="live-text">live</span>
@@ -103,17 +110,56 @@
 
       <aside class="side">
         <section class="pane">
-          <h2>Ledger</h2>
-          <table class="ledger"><tbody id="ledger-body"></tbody></table>
-          <p class="ledger-net" id="ledger-net"></p>
-        </section>
-
-        <section class="pane">
           <h2>Mailbox</h2>
           <ul class="mail" id="mail-body"></ul>
         </section>
       </aside>
     </div>
+  </section>
+
+  <!-- orders: the demo's setup, so a terminal is never needed -->
+  <section id="view-orders" hidden>
+    <div class="run-head">
+      <div>
+        <h1 class="display">Orders</h1>
+        <p class="lede">What each order is worth, and what the provider actually charged for it. The surplus is the only part a refund may touch.</p>
+      </div>
+      <div class="run-actions">
+        <button id="btn-reset" class="ghost danger" type="button">Reset everything</button>
+      </div>
+    </div>
+
+    <form class="ticket orders-form" id="order-form">
+      <input id="order-id" placeholder="order id" autocomplete="off" spellcheck="false" required>
+      <input id="order-item" placeholder="item" autocomplete="off">
+      <input id="order-amount" type="number" min="1" step="1" placeholder="worth, in rupees" required>
+      <input id="order-charges" type="number" min="1" max="10" value="2" title="how many times it was charged">
+      <button type="submit">Add order</button>
+      <span class="form-note" id="order-note"></span>
+    </form>
+
+    <table class="runs orders">
+      <thead>
+        <tr>
+          <th>Order</th><th>Item</th><th>Worth</th><th>Charges</th>
+          <th>Charged</th><th>Refunded</th><th>Surplus</th><th></th>
+        </tr>
+      </thead>
+      <tbody id="orders-body"></tbody>
+    </table>
+    <p class="empty" id="orders-empty" hidden>No orders yet. Add one above, then start a run against it.</p>
+
+    <section class="pane ledger-pane">
+      <h2>Ledger</h2>
+      <p class="note">Append only, so a refund never edits a charge. This is the provider's record, not ours.</p>
+      <table class="ledger wide"><tbody id="ledger-body"></tbody></table>
+      <p class="ledger-net" id="ledger-net"></p>
+    </section>
+  </section>
+
+  <section id="view-devoff" hidden>
+    <h1 class="display">Orders are off</h1>
+    <p class="lede">These endpoints write to the orders database and the ledger, so they are mounted only when the agent runs with <code>--dev</code>.</p>
   </section>
 
   <section id="view-error" hidden>

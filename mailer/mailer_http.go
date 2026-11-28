@@ -13,7 +13,23 @@ func (m *Mailer) Routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /emails", m.handleSend)
 	mux.HandleFunc("GET /emails", m.handleList)
+	// dev only, for the inspector's reset button.
+	mux.HandleFunc("POST /reset", m.handleReset)
 	return mux
+}
+
+// handleReset empties the mailbox, including the keys that deduplicate a
+// resend. Dev only: a mailbox left over from the last demo makes the next one
+// look like it sent mail it never sent.
+func (m *Mailer) handleReset(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	dropped := len(m.sends)
+	m.sends = nil
+	clear(m.byKey)
+	m.seq = 0
+	m.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]int{"dropped": dropped})
 }
 
 // errorBody is the shape Resend answers with, so a caller written against the

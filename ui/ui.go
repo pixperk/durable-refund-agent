@@ -40,6 +40,13 @@ func Handler() http.Handler {
 		_, _ = w.Write(page)
 	})
 
+	// the orders page is the same document again. the script reads the path
+	// and decides which section to show, so there is still one template.
+	mux.HandleFunc("GET /orders", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(page)
+	})
+
 	mux.Handle("GET /assets/", http.StripPrefix("/assets/", http.FileServerFS(assets)))
 	return mux
 }

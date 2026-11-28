@@ -97,6 +97,14 @@ type server struct {
 	// these are here so a page can show what those tools did.
 	providerURL string
 	mailerURL   string
+
+	// db is the orders database. The tools hold their own handle to it; this
+	// one is here for the dev API, which is the only thing that writes to it.
+	db *sql.DB
+
+	// dev decides whether the order endpoints exist at all. Off by default,
+	// because they write to the orders database and the ledger.
+	dev bool
 }
 
 func main() {
@@ -120,6 +128,8 @@ func run() error {
 			"how long a step result lives in redis; must exceed the longest a run can take")
 		approvalFor = flag.Duration("approval-window", approvalWindow,
 			"how long a run waits for a person before the timer rejects it")
+		dev = flag.Bool("dev", false,
+			"mount the order endpoints the inspector needs to seed a demo; they write to the orders database and the ledger, so never in anything reachable")
 	)
 	flag.Parse()
 
@@ -177,6 +187,8 @@ func run() error {
 		queue:       q,
 		providerURL: strings.TrimSuffix(*provider, "/"),
 		mailerURL:   strings.TrimSuffix(*mailerURL, "/"),
+		db:          db,
+		dev:         *dev,
 	}
 
 	mux := http.NewServeMux()
@@ -201,6 +213,20 @@ func run() error {
 	// so there is nothing for the page to disagree with.
 	mux.HandleFunc("GET /api/runs", s.handleAPIRuns)
 	mux.HandleFunc("GET /api/runs/{id}", s.handleAPIRun)
+
+	// the dev API. Mounted only under --dev: these write to the orders
+	// database, the ledger and the mailbox, and one of them empties the step
+	// store. A reader is harmless; a writer reachable from outside is not.
+	mux.HandleFunc("GET /api/dev", s.handleDevMode)
+	if *dev {
+		mux.HandleFunc("GET /api/orders", s.handleOrders)
+		mux.HandleFunc("POST /api/orders", s.handleCreateOrder)
+		mux.HandleFunc("PATCH /api/orders/{id}", s.handleUpdateOrder)
+		mux.HandleFunc("DELETE /api/orders/{id}", s.handleDeleteOrder)
+		mux.HandleFunc("POST /api/orders/{id}/charges", s.handleAddCharge)
+		mux.HandleFunc("POST /api/reset", s.handleReset)
+	}
+
 	mux.Handle("GET /", ui.Handler())
 
 	srv := &http.Server{
@@ -233,6 +259,8 @@ func run() error {
 		"approval_window", approvalWindow,
 		// whether a key is set, never the key.
 		"api_key_set", apiKey != "",
+		// loud, because it is a writable surface.
+		"dev_endpoints", *dev,
 	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

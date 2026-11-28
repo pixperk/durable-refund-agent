@@ -446,3 +446,71 @@ pre.json { max-height: 620px; }
 .pending-actions button:disabled { opacity: 0.4; cursor: default; }
 
 .pill.blocked { color: var(--amber); }
+
+/* ---------- top nav ---------- */
+
+.tabs-top {
+  display: flex;
+  gap: 2px;
+  margin-left: 18px;
+}
+
+.tabs-top a {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--r);
+  color: var(--ink-dim);
+  font-family: var(--ui);
+  font-size: 13px;
+  text-decoration: none;
+}
+
+.tabs-top a:hover { color: var(--ink); background: var(--bg-hover); }
+.tabs-top a.is-on { color: var(--ink); background: var(--bg-raised); }
+
+/* ---------- orders ---------- */
+
+.orders-form { margin-top: 4px; }
+.orders-form input[type="number"] { flex: 0 0 190px; min-width: 0; }
+.orders-form #order-charges { flex: 0 0 90px; }
+
+.ledger-order {
+  color: var(--ink-faint);
+  font-family: var(--mono);
+  font-size: 12px;
+  text-align: left;
+}
+
+table.orders th:last-child,
+table.orders td:last-child { text-align: right; }
+
+table.orders td { vertical-align: middle; }
+
+.row-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  white-space: nowrap;
+}
+
+.row-actions button {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+/* a destructive action is named, never coloured in alone: colour is the
+   reminder, the word is the warning. */
+button.danger { color: var(--red); }
+button.danger:hover { color: var(--red); box-shadow: 0 0 0 1px var(--red); }
+
+tr.editing td { background: var(--bg-raised); }
+tr.editing .note-input { min-width: 0; width: 100%; }
+
+.ledger-pane { margin-top: 36px; }
+.ledger-pane .note { margin-top: -4px; margin-bottom: 14px; }
+
+table.ledger.wide { width: 100%; }
+table.ledger.wide td:first-child { width: auto; }

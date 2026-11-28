@@ -383,3 +383,69 @@ func TestTheAtomicLookupWinsTheSameRace(t *testing.T) {
 		t.Errorf("%d refunds, want 1: the key lookup is not covering the append", n)
 	}
 }
+
+func TestResetEmptiesTheLedgerAndTheIdempotencyIndex(t *testing.T) {
+	p := newSeededProvider(t, Options{})
+	srv := newTestServer(t, p)
+
+	postRefund(t, srv, "refund:r1:tool-4-0", "ch_1", testAmount)
+	if n := countRefunds(t, p); n != 1 {
+		t.Fatalf("setup: %d refunds, want 1", n)
+	}
+
+	mustReset(t, srv)
+
+	if entries := getLedger(t, srv); len(entries) != 0 {
+		t.Fatalf("%d entries survived the reset", len(entries))
+	}
+
+	// the index too. a key left behind would make the next refund carrying it
+	// replay a refund whose charge no longer exists, which reads as the
+	// idempotency rule working when it is actually a stale row.
+	p.recordCharge(testOrder, testAmount)
+	resp, _ := postRefund(t, srv, "refund:r1:tool-4-0", "ch_1", testAmount)
+	if resp.StatusCode != http.StatusCreated {
+		t.Errorf("reusing a key across a reset returned %d, want 201: the index survived",
+			resp.StatusCode)
+	}
+}
+
+func TestDeletingAnOrderLeavesTheOtherOrdersAlone(t *testing.T) {
+	p := newSeededProvider(t, Options{}) // ch_1 and ch_2 on testOrder
+	srv := newTestServer(t, p)
+	p.recordCharge("7788", 250000) // ch_3, a different order
+
+	req, err := http.NewRequest(http.MethodDelete, srv.URL+"/orders/"+testOrder, nil)
+	if err != nil {
+		t.Fatalf("building the delete: %v", err)
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("deleting: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete returned %d, want 200", resp.StatusCode)
+	}
+
+	entries := getLedger(t, srv)
+	if len(entries) != 1 {
+		t.Fatalf("%d entries left, want 1", len(entries))
+	}
+	if entries[0].OrderID != "7788" {
+		t.Errorf("the surviving entry is for order %s, want 7788", entries[0].OrderID)
+	}
+}
+
+func mustReset(t *testing.T, srv *httptest.Server) {
+	t.Helper()
+
+	resp, err := srv.Client().Post(srv.URL+"/reset", "application/json", nil)
+	if err != nil {
+		t.Fatalf("resetting: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reset returned %d, want 200", resp.StatusCode)
+	}
+}

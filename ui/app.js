@@ -7,8 +7,10 @@
 
 const POLL_MS = 1000;
 
+const VIEWS = ['view-runs', 'view-run', 'view-orders', 'view-devoff', 'view-error'];
+
 const el = (id) => document.getElementById(id);
-const show = (id) => { for (const v of ['view-runs', 'view-run', 'view-error']) el(v).hidden = v !== id; };
+const show = (id) => { for (const v of VIEWS) el(v).hidden = v !== id; };
 
 // what the user has expanded, kept across polls.
 const opened = new Set();
@@ -16,11 +18,16 @@ const opened = new Set();
 let known = new Set();
 let historyView = 'timeline';
 let runID = null;
+// null until /api/dev answers. the Orders link stays hidden until then rather
+// than appearing and vanishing on the first poll.
+let devMode = null;
 
 function routeOf() {
   const m = location.pathname.match(/^\/runs\/([A-Za-z0-9_-]{1,64})$/);
   return m ? m[1] : null;
 }
+
+const onOrders = () => location.pathname === '/orders';
 
 async function getJSON(path) {
   const res = await fetch(path, { headers: { accept: 'application/json' } });
@@ -258,7 +265,6 @@ function renderRun(data) {
   }
 
   renderApprovals(data);
-  renderLedger(data.ledger);
   renderMail(data.emails);
 }
 
@@ -343,7 +349,7 @@ function renderLedger(ledger) {
   body.replaceChildren();
 
   if (!ledger || !ledger.length) {
-    el('ledger-net').textContent = 'provider not reachable';
+    el('ledger-net').textContent = 'nothing charged yet';
     return;
   }
 
@@ -356,11 +362,17 @@ function renderLedger(ledger) {
     kind.className = `kind-${row.kind}`;
     kind.textContent = `${row.kind} ${row.id}`;
 
+    // which order an entry belongs to matters now that the pane covers all of
+    // them, where in the run view there was only ever one.
+    const order = document.createElement('td');
+    order.className = 'ledger-order';
+    order.textContent = row.order_id || '';
+
     const amt = document.createElement('td');
     amt.className = 'amt';
     amt.textContent = (row.kind === 'refund' ? '−' : '') + rupees(row.amount_paise);
 
-    tr.append(kind, amt);
+    tr.append(kind, order, amt);
     body.append(tr);
   }
 
@@ -393,6 +405,192 @@ function renderMail(emails) {
   }
 }
 
+// ---------- orders ----------
+//
+// The demo's setup, moved off the terminal. Everything here writes, so none of
+// it exists unless the agent was started with --dev.
+
+// which row is being edited, kept across polls so a poll cannot close the form
+// under the cursor.
+let editing = null;
+
+function renderOrders(data) {
+  const body = el('orders-body');
+  const orders = data.orders || [];
+  el('orders-empty').hidden = orders.length > 0;
+
+  body.replaceChildren();
+  for (const order of orders) {
+    body.append(editing === order.id ? editRow(order) : orderRow(order));
+  }
+  renderLedger(data.ledger);
+}
+
+function cell(text, cls) {
+  const td = document.createElement('td');
+  if (cls) td.className = cls;
+  td.textContent = text;
+  return td;
+}
+
+function orderRow(order) {
+  const tr = document.createElement('tr');
+
+  const id = document.createElement('td');
+  const code = document.createElement('span');
+  code.className = 'step-name';
+  code.textContent = order.id;
+  id.append(code);
+
+  const surplus = document.createElement('td');
+  surplus.className = 'amt';
+  surplus.textContent = rupees(order.surplus_paise);
+  if (order.surplus_paise > 0) surplus.classList.add('kind-refund');
+  // the badge is the thing worth seeing: it says this order will stop for a
+  // person before any refund is issued.
+  if (order.needs_approval) {
+    const flag = document.createElement('span');
+    flag.className = 'pill blocked';
+    flag.textContent = 'needs approval';
+    surplus.append(document.createTextNode(' '), flag);
+  }
+
+  const actions = document.createElement('td');
+  actions.className = 'row-actions';
+  actions.append(
+    rowButton('+ charge', () => addCharge(order.id)),
+    rowButton('Edit', () => { editing = order.id; tick(); }),
+    rowButton('Delete', () => deleteOrder(order.id), 'danger'),
+  );
+
+  tr.append(
+    id,
+    cell(order.item, 'said'),
+    cell(rupees(order.amount_paise), 'amt'),
+    cell(order.charges, 'count'),
+    cell(rupees(order.charged_paise), 'amt'),
+    cell(order.refunded_paise ? rupees(order.refunded_paise) : '—', 'amt'),
+    surplus,
+    actions,
+  );
+  return tr;
+}
+
+// editRow changes what the order is worth, never what was charged. Moving the
+// worth is how you push an order over the approval threshold without touching
+// the provider's record of what happened.
+function editRow(order) {
+  const tr = document.createElement('tr');
+  tr.className = 'editing';
+
+  const id = document.createElement('td');
+  const code = document.createElement('span');
+  code.className = 'step-name';
+  code.textContent = order.id;
+  id.append(code);
+
+  const item = document.createElement('input');
+  item.className = 'note-input';
+  item.value = order.item;
+
+  const amount = document.createElement('input');
+  amount.type = 'number';
+  amount.min = '1';
+  amount.className = 'note-input';
+  amount.value = order.amount_paise / 100;
+
+  const itemCell = document.createElement('td');
+  itemCell.append(item);
+
+  const amountCell = document.createElement('td');
+  amountCell.colSpan = 5;
+  amountCell.append(amount);
+
+  const actions = document.createElement('td');
+  actions.className = 'row-actions';
+  actions.append(
+    rowButton('Save', () => saveOrder(order.id, item.value, amount.value)),
+    rowButton('Cancel', () => { editing = null; tick(); }),
+  );
+
+  tr.append(id, itemCell, amountCell, actions);
+  return tr;
+}
+
+function rowButton(label, onClick, cls) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = cls === 'danger' ? 'ghost danger' : 'ghost';
+  b.textContent = label;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+async function send(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    headers: body ? { 'content-type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  const parsed = text ? JSON.parse(text) : {};
+  if (!res.ok) throw new Error(parsed.error || `rejected with ${res.status}`);
+  return parsed;
+}
+
+function orderNote(message) {
+  el('order-note').textContent = message || '';
+}
+
+async function addCharge(id) {
+  try {
+    orderNote('');
+    // no amount: charge it again for what it is worth, which is the duplicate.
+    await send('POST', `/api/orders/${id}/charges`, {});
+    tick();
+  } catch (err) {
+    orderNote(err.message);
+  }
+}
+
+async function saveOrder(id, item, rupeesValue) {
+  try {
+    orderNote('');
+    await send('PATCH', `/api/orders/${id}`, {
+      item,
+      amount_paise: Math.round(Number(rupeesValue) * 100),
+    });
+    editing = null;
+    tick();
+  } catch (err) {
+    orderNote(err.message);
+  }
+}
+
+async function deleteOrder(id) {
+  if (!confirm(`Delete order ${id} and every charge and refund on it?`)) return;
+  try {
+    orderNote('');
+    await send('DELETE', `/api/orders/${id}`);
+    tick();
+  } catch (err) {
+    orderNote(err.message);
+  }
+}
+
+async function resetAll() {
+  if (!confirm('Delete every order, charge, refund, email and run?')) return;
+  try {
+    orderNote('');
+    const out = await send('POST', '/api/reset');
+    orderNote(out.failed ? out.failed.join('; ') : 'cleared');
+    editing = null;
+    tick();
+  } catch (err) {
+    orderNote(err.message);
+  }
+}
+
 // ---------- wiring ----------
 
 function crumbs() {
@@ -411,6 +609,10 @@ async function tick() {
     if (runID) {
       renderRun(await getJSON(`/api/runs/${runID}`));
       show('view-run');
+    } else if (onOrders()) {
+      if (devMode === false) { show('view-devoff'); stale(false); return; }
+      renderOrders(await getJSON('/api/orders'));
+      show('view-orders');
     } else {
       renderRuns(await getJSON('/api/runs'));
       show('view-runs');
@@ -458,7 +660,54 @@ el('btn-raw').addEventListener('click', () => {
   window.open(`/api/runs/${runID}`, '_blank');
 });
 
+// the order form and the reset button only exist on the orders page, but the
+// document is one template, so they are wired unconditionally.
+el('order-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  orderNote('');
+
+  try {
+    await send('POST', '/api/orders', {
+      id: el('order-id').value.trim(),
+      item: el('order-item').value.trim(),
+      amount_paise: Math.round(Number(el('order-amount').value) * 100),
+      charges: Number(el('order-charges').value) || 2,
+    });
+    el('order-id').value = '';
+    el('order-item').value = '';
+    el('order-amount').value = '';
+    tick();
+  } catch (err) {
+    orderNote(err.message);
+  }
+});
+
+el('btn-reset').addEventListener('click', resetAll);
+
+function navState() {
+  for (const link of document.querySelectorAll('#nav a')) {
+    const on = link.dataset.nav === (onOrders() ? 'orders' : 'runs');
+    link.classList.toggle('is-on', on && !runID);
+  }
+  el('nav-orders').hidden = devMode !== true;
+}
+
+// asked once, not every poll: whether the endpoints exist cannot change while
+// the page is open, because it is a flag on a running process.
+async function askDevMode() {
+  try {
+    const out = await getJSON('/api/dev');
+    devMode = out.dev === true;
+  } catch {
+    devMode = false;
+  }
+  navState();
+  tick();
+}
+
 runID = routeOf();
 crumbs();
+navState();
 tick();
+askDevMode();
 setInterval(tick, POLL_MS);

@@ -22,6 +22,10 @@ func (p *Provider) Handler() http.Handler {
 	mux.HandleFunc("GET /charges", p.handleCharges)
 	mux.HandleFunc("GET /ledger", p.handleLedger)
 	mux.HandleFunc("POST /charges", p.handleCreateCharge) // dev only, for cmd/seed
+	// dev only, for the inspector's order controls. A real provider has
+	// neither: a ledger you can delete from is not a ledger.
+	mux.HandleFunc("POST /reset", p.handleReset)
+	mux.HandleFunc("DELETE /orders/{id}", p.handleDeleteOrder)
 	return mux
 }
 
@@ -215,4 +219,49 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 		// tell the client.
 		log.Printf("provider: encoding response: %v", err)
 	}
+}
+
+// handleReset drops the whole ledger. Dev only, for the inspector's reset
+// button: a demo that starts from nothing is worth more than one that starts
+// from whatever the last demo left behind.
+func (p *Provider) handleReset(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	entries := len(p.entries)
+	p.entries = nil
+	clear(p.byKey)
+	clear(p.seq)
+	p.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]int{"dropped": entries})
+}
+
+// handleDeleteOrder removes one order's charges and refunds.
+//
+// An append-only ledger has no delete, and that is the point of it. This is
+// not the ledger behaving: it is the demo's undo button, and it exists so a
+// mistyped order can be taken back without resetting everything.
+func (p *Provider) handleDeleteOrder(w http.ResponseWriter, r *http.Request) {
+	orderID := r.PathValue("id")
+	if orderID == "" {
+		http.Error(w, "order id is required", http.StatusBadRequest)
+		return
+	}
+
+	p.mu.Lock()
+	kept := p.entries[:0]
+	var dropped int
+	for _, e := range p.entries {
+		if e.OrderID == orderID {
+			dropped++
+			if e.IdempotencyKey != "" {
+				delete(p.byKey, e.IdempotencyKey)
+			}
+			continue
+		}
+		kept = append(kept, e)
+	}
+	p.entries = kept
+	p.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]int{"dropped": dropped})
 }

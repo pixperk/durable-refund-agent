@@ -239,3 +239,34 @@ func TestListReturnsWhatWasSent(t *testing.T) {
 		t.Errorf("listed %+v, want the email that was sent", out[0])
 	}
 }
+
+func TestResetEmptiesTheMailboxAndTheIdempotencyIndex(t *testing.T) {
+	srv, m := newTestServer(t, Options{})
+
+	if code, _ := post(t, srv, "email:r1:tool-5-0", "a@example.com", "About your refund", "done"); code != http.StatusCreated {
+		t.Fatalf("setup: send returned %d, want 201", code)
+	}
+
+	resp, err := srv.Client().Post(srv.URL+"/reset", "application/json", nil)
+	if err != nil {
+		t.Fatalf("resetting: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reset returned %d, want 200", resp.StatusCode)
+	}
+
+	if n := countSends(t, m); n != 0 {
+		t.Fatalf("%d emails survived the reset", n)
+	}
+
+	// the key index too: a key left behind would make the next send carrying
+	// it answer "already sent" for a mailbox that is empty.
+	code, _ := post(t, srv, "email:r1:tool-5-0", "a@example.com", "About your refund", "done")
+	if code != http.StatusCreated {
+		t.Errorf("reusing a key across a reset returned %d, want 201: the index survived", code)
+	}
+	if n := countSends(t, m); n != 1 {
+		t.Errorf("%d emails after the resend, want 1", n)
+	}
+}
