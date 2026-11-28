@@ -37,6 +37,8 @@ func run() error {
 		"append the refund, then drop the connection")
 	flag.DurationVar(&opts.SlowRefunds, "slow-refunds", 0,
 		"delay the refund response by this much")
+	flag.BoolVar(&opts.RacyIdempotency, "racy-idempotency", false,
+		"look the key up outside the lock that appends, so two requests can both create")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
@@ -68,6 +70,7 @@ func run() error {
 		"allow_over_refunds", opts.AllowOverRefunds,
 		"crash_after_refund", opts.CrashAfterRefund,
 		"slow_refunds", opts.SlowRefunds,
+		"racy_idempotency", opts.RacyIdempotency,
 	)
 
 	errc := make(chan error, 1)

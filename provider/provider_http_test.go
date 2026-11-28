@@ -334,3 +334,52 @@ func TestNoProtectionsReproduceTheDoubleRefund(t *testing.T) {
 			refundable, -testAmount)
 	}
 }
+
+// TestRacyIdempotencyLosesTheRace is the failure RacyIdempotency exists to
+// stage, asserted rather than left to a demo.
+//
+// Two requests with one key, sent together. The lookup happens outside the
+// lock that appends, so both miss and both create. This is what a caller
+// cannot detect from the outside: the first response is a 201 either way.
+func TestRacyIdempotencyLosesTheRace(t *testing.T) {
+	t.Parallel()
+	p := newSeededProvider(t, Options{RacyIdempotency: true, AllowOverRefunds: true})
+	srv := newTestServer(t, p)
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			postRefund(t, srv, "refund:r6:tool-4-0", "ch_2", testAmount)
+		}()
+	}
+	wg.Wait()
+
+	if n := countRefunds(t, p); n != 2 {
+		t.Errorf("%d refunds, want 2: the race did not fire, so the demo is a coin flip", n)
+	}
+}
+
+// TestTheAtomicLookupWinsTheSameRace is the control. Identical requests against
+// a provider that checks and appends under one lock produce one refund, which
+// is what every real provider does and what makes the key worth sending.
+func TestTheAtomicLookupWinsTheSameRace(t *testing.T) {
+	t.Parallel()
+	p := newSeededProvider(t, Options{AllowOverRefunds: true})
+	srv := newTestServer(t, p)
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			postRefund(t, srv, "refund:r6:tool-4-0", "ch_2", testAmount)
+		}()
+	}
+	wg.Wait()
+
+	if n := countRefunds(t, p); n != 1 {
+		t.Errorf("%d refunds, want 1: the key lookup is not covering the append", n)
+	}
+}

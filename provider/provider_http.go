@@ -26,10 +26,27 @@ func (p *Provider) Handler() http.Handler {
 }
 
 func (p *Provider) recordRefund(key, chargeID string, paise int64) (entry, bool, error) {
+	if p.opts.RacyIdempotency {
+		// the gap: read the key, let go of the lock, and only then write. a
+		// second request carrying the same key reaches the same conclusion in
+		// the window between the two, and both of them create.
+		p.mu.Lock()
+		prev, seen := p.byKey[key]
+		p.mu.Unlock()
+		if seen {
+			return prev, false, nil
+		}
+		// widen the window so the demo is not a coin flip. a real service
+		// loses this race on a database round trip rather than a sleep.
+		time.Sleep(100 * time.Millisecond)
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if !p.opts.IgnoreIdempotency {
+	// the atomic lookup is skipped under RacyIdempotency: doing it here, inside
+	// the lock that also covers the append, is the whole of the correctness.
+	if !p.opts.IgnoreIdempotency && !p.opts.RacyIdempotency {
 		if prev, ok := p.byKey[key]; ok {
 			return prev, false, nil
 		}

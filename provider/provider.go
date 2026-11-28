@@ -40,6 +40,17 @@ type Options struct {
 
 	// SlowRefunds delays the response, to blow a caller's timeout on demand.
 	SlowRefunds time.Duration
+
+	// RacyIdempotency splits the key lookup from the append, so two requests
+	// carrying the same key can both miss and both create a refund. It models a
+	// provider that checks and writes as two operations instead of one.
+	//
+	// No real payment provider behaves this way: stripe returns 409 Conflict
+	// while a key is still in flight, which means a key has three states rather
+	// than two. This is what a service written in a hurry does, and the reason
+	// it is worth modelling is that a caller cannot tell the two apart from the
+	// outside. Both answer 201 the first time.
+	RacyIdempotency bool
 }
 
 type Provider struct {
