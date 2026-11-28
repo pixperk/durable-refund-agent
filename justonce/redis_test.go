@@ -400,3 +400,145 @@ func TestConcurrentStepsAgainstRedis(t *testing.T) {
 		t.Errorf("Stats() = (%d, %d), want (0, %d)", replayed, ran, n)
 	}
 }
+
+func TestRedisTryLockRefusesASecondHolder(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, time.Minute)
+	ctx := context.Background()
+	t.Cleanup(func() { f.rdb.Del(context.Background(), lockKey(f.runID)) })
+
+	ok, err := f.store.TryLock(ctx, f.runID, "token-a", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("first TryLock: ok=%v, err=%v", ok, err)
+	}
+
+	// a refusal is an answer, not a failure: err must stay nil.
+	ok, err = f.store.TryLock(ctx, f.runID, "token-b", time.Minute)
+	if err != nil {
+		t.Fatalf("a held lock reported an error: %v", err)
+	}
+	if ok {
+		t.Error("two invocations hold the same run at once")
+	}
+}
+
+// TestRedisUnlockWithTheWrongTokenKeepsTheLock is why the release is a script.
+// A holder whose lease expired must not be able to delete the lock of whoever
+// took it next, which is worse than never having locked at all.
+func TestRedisUnlockWithTheWrongTokenKeepsTheLock(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, time.Minute)
+	ctx := context.Background()
+	t.Cleanup(func() { f.rdb.Del(context.Background(), lockKey(f.runID)) })
+
+	if ok, _ := f.store.TryLock(ctx, f.runID, "token-a", time.Minute); !ok {
+		t.Fatal("could not take a free lock")
+	}
+	if err := f.store.Unlock(ctx, f.runID, "token-b"); err != nil {
+		t.Fatalf("Unlock with a stranger's token errored: %v", err)
+	}
+	if ok, _ := f.store.TryLock(ctx, f.runID, "token-c", time.Minute); ok {
+		t.Error("a stranger's Unlock released the lock")
+	}
+}
+
+func TestRedisUnlockReleasesForTheHolder(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, time.Minute)
+	ctx := context.Background()
+	t.Cleanup(func() { f.rdb.Del(context.Background(), lockKey(f.runID)) })
+
+	if ok, _ := f.store.TryLock(ctx, f.runID, "token-a", time.Minute); !ok {
+		t.Fatal("could not take a free lock")
+	}
+	if err := f.store.Unlock(ctx, f.runID, "token-a"); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	if ok, _ := f.store.TryLock(ctx, f.runID, "token-b", time.Minute); !ok {
+		t.Error("the lock was not released")
+	}
+}
+
+// TestTheLockCarriesATTL guards the half of SET NX PX that is silent when it
+// goes wrong. A lock with no expiry survives the process that took it, and the
+// run is then blocked until somebody deletes the key by hand.
+func TestTheLockCarriesATTL(t *testing.T) {
+	t.Parallel()
+
+	const ttl = 90 * time.Second
+	f := newFixture(t, time.Minute)
+	ctx := context.Background()
+	t.Cleanup(func() { f.rdb.Del(context.Background(), lockKey(f.runID)) })
+
+	if ok, _ := f.store.TryLock(ctx, f.runID, "token-a", ttl); !ok {
+		t.Fatal("could not take a free lock")
+	}
+
+	got, err := f.rdb.TTL(ctx, lockKey(f.runID)).Result()
+	if err != nil {
+		t.Fatalf("TTL: %v", err)
+	}
+	switch {
+	case got == -1:
+		t.Fatal("the lock has no expiry: a crashed holder blocks the run forever")
+	case got == -2:
+		t.Fatal("the lock key does not exist")
+	case got > ttl || got < ttl-30*time.Second:
+		t.Errorf("ttl %v, want near %v", got, ttl)
+	}
+}
+
+// TestTheLockKeyIsNotAStepKey keeps the two keyspaces apart, so a SCAN over
+// steps cannot find a live lock and a cleanup cannot delete one.
+func TestTheLockKeyIsNotAStepKey(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, time.Minute)
+	if got, want := lockKey(f.runID), "run:"+f.runID+":lock"; got != want {
+		t.Errorf("lockKey = %q, want %q", got, want)
+	}
+	if strings.Contains(lockKey(f.runID), ":step:") {
+		t.Error("the lock key lives inside the step keyspace")
+	}
+}
+
+// TestOnlyOneCallerTakesTheRedisLock is the property the whole mechanism rests
+// on, against a real server rather than a map.
+func TestOnlyOneCallerTakesTheRedisLock(t *testing.T) {
+	t.Parallel()
+
+	const n = 10
+	f := newFixture(t, time.Minute)
+	ctx := context.Background()
+	t.Cleanup(func() { f.rdb.Del(context.Background(), lockKey(f.runID)) })
+
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		held int
+	)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, err := f.store.TryLock(ctx, f.runID, fmt.Sprintf("token-%d", i), time.Minute)
+			if err != nil {
+				t.Errorf("TryLock: %v", err)
+				return
+			}
+			if ok {
+				mu.Lock()
+				held++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if held != 1 {
+		t.Errorf("%d of %d callers took the lock, want exactly 1", held, n)
+	}
+}

@@ -72,6 +72,16 @@ func (s *spyStore) Set(ctx context.Context, runID, step string, result json.RawM
 	return s.inner.Set(ctx, runID, step, result)
 }
 
+// the lock half of Store, delegated: these tests are about Step, and a spy that
+// refused to lock would fail them for a reason unrelated to what they check.
+func (s *spyStore) TryLock(ctx context.Context, runID, token string, ttl time.Duration) (bool, error) {
+	return s.inner.TryLock(ctx, runID, token, ttl)
+}
+
+func (s *spyStore) Unlock(ctx context.Context, runID, token string) error {
+	return s.inner.Unlock(ctx, runID, token)
+}
+
 func (s *spyStore) seen() storeCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()

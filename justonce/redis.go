@@ -85,3 +85,29 @@ func OpenRedis(ctx context.Context, url string) (*redis.Client, error) {
 	}
 	return rdb, nil
 }
+
+func lockKey(runID string) string { return "run:" + runID + ":lock" }
+
+func (s *RedisStore) TryLock(ctx context.Context, runID, token string, ttl time.Duration) (bool, error) {
+	// SET NX PX is the whole acquire: one command, already atomic. redis gives
+	// us this conditional as a flag, which is why no script is needed here.
+	ok, err := s.rdb.SetNX(ctx, lockKey(runID), token, ttl).Result()
+	if err != nil {
+		return false, fmt.Errorf("redis lock %s: %w", lockKey(runID), err)
+	}
+	return ok, nil
+}
+
+var releaseLock = redis.NewScript(`
+	if redis.call("get", KEYS[1]) == ARGV[1] then
+		return redis.call("del", KEYS[1])
+	end
+	return 0
+`)
+
+func (s *RedisStore) Unlock(ctx context.Context, runID, token string) error {
+	if err := releaseLock.Run(ctx, s.rdb, []string{lockKey(runID)}, token).Err(); err != nil {
+		return fmt.Errorf("redis unlock %s: %w", lockKey(runID), err)
+	}
+	return nil
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestGetOnAnEmptyStoreReportsMissRatherThanError(t *testing.T) {
@@ -173,5 +174,115 @@ func TestKeysCollideAcrossTheSeparator(t *testing.T) {
 
 	if a, b := key("r1:x", "s"), key("r1", "x:s"); a != b {
 		t.Errorf("key no longer collides (%q vs %q): invert this test", a, b)
+	}
+}
+
+func TestTryLockRefusesASecondHolder(t *testing.T) {
+	t.Parallel()
+
+	m := NewMemoryStore()
+	ctx := context.Background()
+
+	ok, err := m.TryLock(ctx, "r1", "token-a", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("first TryLock: ok=%v, err=%v", ok, err)
+	}
+
+	// a refusal is an answer, not a failure: err must stay nil.
+	ok, err = m.TryLock(ctx, "r1", "token-b", time.Minute)
+	if err != nil {
+		t.Fatalf("a held lock reported an error: %v", err)
+	}
+	if ok {
+		t.Error("two invocations hold the same run at once")
+	}
+}
+
+// TestUnlockWithTheWrongTokenKeepsTheLock is the whole reason the release is a
+// compare-and-delete. A holder whose lease expired must not be able to remove
+// the lock of whoever took it next, which is worse than never locking at all.
+func TestUnlockWithTheWrongTokenKeepsTheLock(t *testing.T) {
+	t.Parallel()
+
+	m := NewMemoryStore()
+	ctx := context.Background()
+
+	if ok, _ := m.TryLock(ctx, "r1", "token-a", time.Minute); !ok {
+		t.Fatal("could not take a free lock")
+	}
+	if err := m.Unlock(ctx, "r1", "token-b"); err != nil {
+		t.Fatalf("Unlock with a stranger's token errored: %v", err)
+	}
+
+	if ok, _ := m.TryLock(ctx, "r1", "token-c", time.Minute); ok {
+		t.Error("a stranger's Unlock released the lock")
+	}
+}
+
+func TestUnlockReleasesForTheHolder(t *testing.T) {
+	t.Parallel()
+
+	m := NewMemoryStore()
+	ctx := context.Background()
+
+	if ok, _ := m.TryLock(ctx, "r1", "token-a", time.Minute); !ok {
+		t.Fatal("could not take a free lock")
+	}
+	if err := m.Unlock(ctx, "r1", "token-a"); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	if ok, _ := m.TryLock(ctx, "r1", "token-b", time.Minute); !ok {
+		t.Error("the lock was not released")
+	}
+}
+
+func TestLocksAreScopedToARun(t *testing.T) {
+	t.Parallel()
+
+	m := NewMemoryStore()
+	ctx := context.Background()
+
+	if ok, _ := m.TryLock(ctx, "r1", "token-a", time.Minute); !ok {
+		t.Fatal("r1: could not take a free lock")
+	}
+	if ok, err := m.TryLock(ctx, "r2", "token-b", time.Minute); err != nil || !ok {
+		t.Errorf("r2 blocked on r1's lock: ok=%v, err=%v", ok, err)
+	}
+}
+
+// TestOnlyOneGoroutineTakesTheLock is what the mutex is for, and it is the
+// failure the lock exists to prevent, one layer down.
+func TestOnlyOneGoroutineTakesTheLock(t *testing.T) {
+	t.Parallel()
+
+	const n = 50
+	m := NewMemoryStore()
+	ctx := context.Background()
+
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		held int
+	)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, err := m.TryLock(ctx, "r1", fmt.Sprintf("token-%d", i), time.Minute)
+			if err != nil {
+				t.Errorf("TryLock: %v", err)
+				return
+			}
+			if ok {
+				mu.Lock()
+				held++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if held != 1 {
+		t.Errorf("%d of %d goroutines took the lock, want exactly 1", held, n)
 	}
 }

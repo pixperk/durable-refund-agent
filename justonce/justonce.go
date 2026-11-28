@@ -15,6 +15,20 @@ const saveTimeout = 5 * time.Second
 type Store interface {
 	Get(ctx context.Context, runID, step string) (json.RawMessage, bool, error)
 	Set(ctx context.Context, runID, step string, result json.RawMessage) error
+
+	// TryLock reports whether this invocation may run. It is false, with no
+	// error, when someone else holds the run: that is an answer, not a failure.
+	//
+	// token identifies the holder and must be different for every invocation,
+	// which is the one place in this engine where a random value is the correct
+	// choice. The ttl bounds how long a holder that never returns can block the
+	// run, so it covers one invocation rather than the whole run.
+	TryLock(ctx context.Context, runID, token string, ttl time.Duration) (bool, error)
+
+	// Unlock releases the run only if token still holds it. A plain delete
+	// would let a holder whose ttl expired remove the lock of whoever took it
+	// next, which is worse than never having locked at all.
+	Unlock(ctx context.Context, runID, token string) error
 }
 
 type Ctx struct {

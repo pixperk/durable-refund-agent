@@ -55,6 +55,12 @@ type server struct {
 	// and the engine would look broken rather than merely not durable.
 	store   justonce.Store
 	timeout time.Duration
+
+	// lockTTL bounds how long a run stays locked by an invocation that never
+	// returns. It covers one invocation, not the whole run: a suspended run has
+	// returned and released. Too short and a slow invocation loses its lock
+	// while still working; too long and a crashed one blocks the run.
+	lockTTL time.Duration
 }
 
 func main() {
@@ -112,6 +118,9 @@ func run() error {
 		agent:   agent.New(llm.NewClient(*llmURL, *model, apiKey), reg),
 		store:   store,
 		timeout: *timeout,
+		// generous margin over the request deadline: the handler releases the
+		// lock itself, so the ttl only matters when it never gets the chance.
+		lockTTL: *timeout + 30*time.Second,
 	}
 
 	mux := http.NewServeMux()
@@ -244,6 +253,45 @@ func (s *server) handleTicket(w http.ResponseWriter, r *http.Request) {
 
 	log := slog.With("req", reqID, "run", req.RunID)
 	log.Info("ticket received", "chars", len(req.Message))
+
+	// one invocation of a run at a time. the token is random on purpose, and it
+	// is the only identifier here that must never repeat: it is what proves the
+	// lock is still ours when we come to release it. every other name in this
+	// engine has to be deterministic, and this one has to not be.
+	token := rand.Text()
+	locked, err := s.store.TryLock(ctx, req.RunID, token, s.lockTTL)
+	if err != nil {
+		log.Error("could not take the run lock", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "could not take the run lock",
+			"req":   reqID,
+			"run":   req.RunID,
+		})
+		return
+	}
+	if !locked {
+		// 409 rather than a wait: holding a connection open for a run we cannot
+		// see is worse than telling the caller to come back. this is also what
+		// stripe answers when an idempotency key is still in flight.
+		log.Warn("run is already in flight, refusing")
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "this run is already being worked on",
+			"req":   reqID,
+			"run":   req.RunID,
+		})
+		return
+	}
+	defer func() {
+		// the same hazard as the step save, for the same reason. by now ctx is
+		// very likely cancelled or past its deadline, and an Unlock on a dead
+		// context fails, which leaves the run locked until the ttl expires.
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer rcancel()
+
+		if err := s.store.Unlock(rctx, req.RunID, token); err != nil {
+			log.Error("could not release the run lock", "err", err, "ttl", s.lockTTL)
+		}
+	}()
 
 	// a fresh handle per attempt, the shared store behind it. the handle holds
 	// the step names this attempt has claimed; the store holds the results.
