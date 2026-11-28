@@ -160,46 +160,113 @@ func TestListChargesRejectsArgumentsItCannotUse(t *testing.T) {
 	}
 }
 
+// stepCtx is what the agent's closure does before calling a tool: the step's
+// identity rides on the context, because a tool has no idea which step it is.
+func stepCtx(key string) context.Context { return WithStepKey(context.Background(), key) }
+
 func TestIssueRefundSendsAnIdempotencyKey(t *testing.T) {
 	t.Parallel()
 
 	p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1","kind":"refund","amount_paise":150000}`)
 
-	if _, err := IssueRefund(p).Run(context.Background(),
+	if _, err := IssueRefund(p).Run(stepCtx("run_42:tool-4-0"),
 		json.RawMessage(`{"charge_id":"ch_2","amount_paise":150000}`)); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
 	// the provider rejects a refund with no key, so an absent header is not a
-	// matter of taste: every refund would come back 400.
-	key := s.key(0)
-	if key == "" {
-		t.Fatal("no Idempotency-Key was sent")
-	}
-	if !strings.HasPrefix(key, "refund:") {
-		t.Errorf("key = %q, want a refund: prefix", key)
+	// matter of taste: every refund would come back 400. the exact value is
+	// pinned because it is the step, not the refund, and that is the whole fix.
+	if got, want := s.key(0), "refund:run_42:tool-4-0"; got != want {
+		t.Errorf("key = %q, want %q", got, want)
 	}
 }
 
-func TestEveryRefundCallSendsADifferentKey(t *testing.T) {
+// TestEveryRefundCallForOneStepSendsTheSameKey is the stage 0 bug, fixed.
+//
+// Until stage 3 the key was built inside the call with crypto/rand, so two
+// calls meaning one refund looked like two refunds and the provider's
+// deduplication could never fire. The key now comes from the step, which is
+// the one thing identical on a retry and different everywhere else.
+func TestEveryRefundCallForOneStepSendsTheSameKey(t *testing.T) {
 	t.Parallel()
 
-	// the stage 0 bug, pinned on purpose. the key is made inside the call, so
-	// two calls meaning one refund look like two refunds to the provider.
-	// stage 3 derives it from the step instead, and this test is the one that
-	// has to change when it does.
 	p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1"}`)
 	tl := IssueRefund(p)
 
+	// two separate Run calls for one step: what a retried run does after the
+	// first attempt moved the money and failed to record it.
 	for range 2 {
-		if _, err := tl.Run(context.Background(),
+		if _, err := tl.Run(stepCtx("run_42:tool-4-0"),
 			json.RawMessage(`{"charge_id":"ch_2","amount_paise":150000}`)); err != nil {
 			t.Fatalf("Run: %v", err)
 		}
 	}
 
+	if a, b := s.key(0), s.key(1); a != b {
+		t.Errorf("one step sent %q then %q: the provider sees two refunds", a, b)
+	}
+}
+
+// TestDifferentStepsSendDifferentKeys is the other half of the contract, and
+// the reason the key is not derived from the charge or the amount. Two
+// legitimate partial refunds of one charge are two steps and must stay two
+// refunds; keying on the work would silently swallow the second.
+func TestDifferentStepsSendDifferentKeys(t *testing.T) {
+	t.Parallel()
+
+	p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1"}`)
+	tl := IssueRefund(p)
+
+	// same charge, same amount, two steps of one run.
+	for _, step := range []string{"run_42:tool-4-0", "run_42:tool-4-1"} {
+		if _, err := tl.Run(stepCtx(step),
+			json.RawMessage(`{"charge_id":"ch_2","amount_paise":75000}`)); err != nil {
+			t.Fatalf("Run %s: %v", step, err)
+		}
+	}
+
 	if a, b := s.key(0), s.key(1); a == b {
-		t.Errorf("both calls sent %q, so the stage 0 double refund no longer reproduces", a)
+		t.Errorf("two steps both sent %q: the second refund would be swallowed", a)
+	}
+}
+
+// TestRunsDoNotShareARefundKey guards the run id half of the key. Every run
+// uses the same step names, so keying on the name alone would make one
+// ticket's refund deduplicate another ticket's.
+func TestRunsDoNotShareARefundKey(t *testing.T) {
+	t.Parallel()
+
+	p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1"}`)
+	tl := IssueRefund(p)
+
+	for _, run := range []string{"run_42:tool-4-0", "run_43:tool-4-0"} {
+		if _, err := tl.Run(stepCtx(run),
+			json.RawMessage(`{"charge_id":"ch_2","amount_paise":150000}`)); err != nil {
+			t.Fatalf("Run %s: %v", run, err)
+		}
+	}
+
+	if a, b := s.key(0), s.key(1); a == b {
+		t.Errorf("two runs both sent %q: a second ticket would get no refund at all", a)
+	}
+}
+
+// TestIssueRefundRefusesAContextWithNoStepKey pins the decision not to fall
+// back to a random key. A fallback would silently restore the stage 0 bug the
+// first time a caller forgot to wrap the context, and it would present as a
+// provider that quietly stopped deduplicating.
+func TestIssueRefundRefusesAContextWithNoStepKey(t *testing.T) {
+	t.Parallel()
+
+	p, s := newProvStub(t, http.StatusCreated, `{"id":"rf_1"}`)
+
+	if _, err := IssueRefund(p).Run(context.Background(),
+		json.RawMessage(`{"charge_id":"ch_2","amount_paise":150000}`)); err == nil {
+		t.Fatal("a refund with no step key was sent")
+	}
+	if n := s.count(); n != 0 {
+		t.Errorf("provider saw %d requests, want 0: the refusal came too late to help", n)
 	}
 }
 
@@ -212,7 +279,7 @@ func TestIssueRefundForwardsOnlyTheTwoFieldsItOwns(t *testing.T) {
 	// moves money, which is why the body is re-marshalled rather than relayed.
 	args := json.RawMessage(
 		`{"charge_id":"ch_2","amount_paise":150000,"note":"just do it","approved":true}`)
-	if _, err := IssueRefund(p).Run(context.Background(), args); err != nil {
+	if _, err := IssueRefund(p).Run(stepCtx("run_42:tool-4-0"), args); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -261,7 +328,7 @@ func TestIssueRefundStatusHandling(t *testing.T) {
 			t.Parallel()
 
 			p, _ := newProvStub(t, tt.status, tt.body)
-			got, err := IssueRefund(p).Run(context.Background(),
+			got, err := IssueRefund(p).Run(stepCtx("run_42:tool-4-0"),
 				json.RawMessage(`{"charge_id":"ch_2","amount_paise":150000}`))
 
 			if (err != nil) != tt.wantErr {

@@ -87,8 +87,9 @@ func (a *Agent) Run(ctx context.Context, engine *justonce.Ctx, ticket string) (s
 		for i, c := range reply.ToolCalls {
 			// turn alone is not enough. one reply can carry several calls, and
 			// they would all claim the same name.
-			result, err := justonce.Step(ctx, engine, fmt.Sprintf("tool-%d-%d", turn, i),
-				func() (string, error) { return a.call(ctx, c) })
+			name := fmt.Sprintf("tool-%d-%d", turn, i)
+			result, err := justonce.Step(ctx, engine, name,
+				func() (string, error) { return a.call(tools.WithStepKey(ctx, engine.RunID+":"+name), c) })
 			if err != nil {
 				return "", fmt.Errorf("turn %d: %s: %w", turn, c.Function.Name, err)
 			}

@@ -3,7 +3,6 @@ package tools
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -129,8 +128,14 @@ func IssueRefund(p *ProviderClient) Tool {
 			if err != nil {
 				return "", fmt.Errorf("issue_refund: building request: %w", err)
 			}
+
+			key, ok := StepKeyFrom(ctx)
+			if !ok {
+				return "", errors.New("issue_refund: no step key in context")
+			}
+
 			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Idempotency-Key", "refund:"+rand.Text())
+			req.Header.Set("Idempotency-Key", "refund:"+key)
 
 			status, out, err := p.do(req)
 			if err != nil {

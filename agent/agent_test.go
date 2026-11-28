@@ -789,3 +789,54 @@ func TestAnUnknownToolIsMemoized(t *testing.T) {
 		t.Errorf("Stats() = (%d, %d), want nothing re-run", replayed, ran)
 	}
 }
+
+// TestTheStepKeyReachesTheTool covers the seam between the engine and the
+// tools, which nothing else does.
+//
+// The agent is the only thing holding both the run id and the step name, so if
+// it stops passing them, issue_refund loses its idempotency key and the
+// provider starts seeing every retry as a brand new refund. That failure is
+// invisible from either side on its own: the engine replays correctly and the
+// tool sends a well-formed request.
+func TestTheStepKeyReachesTheTool(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu   sync.Mutex
+		keys []string
+	)
+	capture := tools.Tool{
+		Name:        "get_order",
+		Description: "records the step key it was handed",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{},"required":[]}`),
+		Run: func(ctx context.Context, _ json.RawMessage) (string, error) {
+			k, ok := tools.StepKeyFrom(ctx)
+			if !ok {
+				k = "<missing>"
+			}
+			mu.Lock()
+			keys = append(keys, k)
+			mu.Unlock()
+			return `{"id":"4512"}`, nil
+		},
+	}
+
+	// two calls in one reply, so the index half of the name is exercised too.
+	a, _ := newAgent(t, []string{
+		asksFor(t, call("c1", "get_order", `{}`), call("c2", "get_order", `{}`)),
+		answers(t, "done"),
+	}, capture)
+
+	if _, err := a.Run(context.Background(),
+		justonce.New("r1", justonce.NewMemoryStore()), "ticket"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	mu.Lock()
+	got := strings.Join(keys, ",")
+	mu.Unlock()
+
+	if want := "r1:tool-1-0,r1:tool-1-1"; got != want {
+		t.Errorf("tool saw %q, want %q", got, want)
+	}
+}
