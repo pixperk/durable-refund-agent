@@ -377,9 +377,15 @@ func TestAContinueWithABadRunIDIsRefused(t *testing.T) {
 			// signed, because an unsigned request never reaches the check.
 			s.handleContinue(rec, signedRequest(t, testCurrentKey, testContinueURL, tt.body))
 
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("status = %d, want 400: a retry would fail the same way three times: %s",
-					rec.Code, rec.Body)
+			// 489, not 400. QStash retries anything that is not 2xx, and a
+			// malformed run id does not become well formed on the second
+			// attempt: four deliveries and three backoffs to reach the dead
+			// letter queue it was always going to.
+			if rec.Code != 489 {
+				t.Fatalf("status = %d, want 489: %s", rec.Code, rec.Body)
+			}
+			if got := rec.Header().Get("Upstash-NonRetryable-Error"); got != "true" {
+				t.Errorf("Upstash-NonRetryable-Error = %q, want true: qstash will retry this", got)
 			}
 			if n := model.count(); n != 0 {
 				t.Errorf("the model was called %d times, want 0", n)

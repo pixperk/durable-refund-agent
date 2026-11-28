@@ -28,6 +28,12 @@ type publisher interface {
 	// Upstash-Delay, which is how a round that was told to come back later
 	// does so without anything staying awake in the meantime.
 	publishContinue(runID string, wait time.Duration) (messageID string, err error)
+
+	// publishTimeout schedules the message that will reject an approval
+	// nobody got to. It is the only use this service has for a long delay,
+	// and the reason the queue holds it rather than a goroutine is that a
+	// goroutine does not survive a deploy and this has to wait a day.
+	publishTimeout(runID, event string, after time.Duration) (messageID string, err error)
 }
 
 // verifier proves a request came from QStash. *qstash.Receiver satisfies it.
@@ -67,6 +73,12 @@ type runPublisher struct {
 	q           *qstash.Client
 	continueURL string
 
+	// timeoutURL is a second destination and not a query parameter on the
+	// first, because the signature covers the url QStash was asked to call.
+	// One endpoint serving both would mean one of them accepts signatures
+	// minted for the other.
+	timeoutURL string
+
 	// roundTimeout becomes Upstash-Timeout. Left to the plan default, QStash
 	// would wait minutes for a round that gives up in seconds, and would retry
 	// one that is still working.
@@ -92,6 +104,22 @@ func (p *runPublisher) publishContinue(runID string, wait time.Duration) (string
 	res, err := p.q.PublishJSON(opts)
 	if err != nil {
 		return "", fmt.Errorf("publishing continue for run %s: %w", runID, err)
+	}
+	return res.MessageId, nil
+}
+
+func (p *runPublisher) publishTimeout(runID, event string, after time.Duration) (string, error) {
+	res, err := p.q.PublishJSON(qstash.PublishJSONOptions{
+		Url:  p.timeoutURL,
+		Body: map[string]any{"run_id": runID, "event": event},
+		// the whole approval window as a delay. The queue holds the message
+		// and nothing of ours is awake for the day it waits, which is the
+		// same property the rate limit delay relies on, at a different scale.
+		Delay:   upstashSeconds(after),
+		Timeout: upstashSeconds(p.roundTimeout + publishSlack),
+	})
+	if err != nil {
+		return "", fmt.Errorf("publishing the timeout for %s of run %s: %w", event, runID, err)
 	}
 	return res.MessageId, nil
 }
@@ -180,6 +208,7 @@ func openQueue(roundTimeout time.Duration) (*queue, error) {
 				Client: &http.Client{Timeout: publishTimeout},
 			}),
 			continueURL:  continueURL,
+			timeoutURL:   public + "/runs/timeout",
 			roundTimeout: roundTimeout,
 		},
 		receiver:    qstash.NewReceiver(current, next),
@@ -195,6 +224,22 @@ func isLoopback(host string) bool {
 	return false
 }
 
+// writeDead answers a QStash delivery that can never succeed.
+//
+// QStash retries anything that is not 2xx, so a message our own code will
+// reject identically every time costs four deliveries and three backoffs
+// before it reaches the dead letter queue it was always going to. A malformed
+// run id does not become well formed on the second attempt, and a signature
+// that did not verify will not verify later.
+//
+// 489 with Upstash-NonRetryable-Error is the documented way to say so: QStash
+// marks the message failed at once and dead letters it, where a person can
+// actually look at it.
+func writeDead(w http.ResponseWriter, reason string) {
+	w.Header().Set("Upstash-NonRetryable-Error", "true")
+	writeJSON(w, 489, map[string]string{"error": reason})
+}
+
 // verified reads the body and proves QStash sent it.
 //
 // The raw bytes are read before anything decodes them, because the signature
@@ -203,6 +248,23 @@ func isLoopback(host string) bool {
 func (s *server) verified(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	if s.queue == nil {
 		return nil, fmt.Errorf("no queue is configured, so no signature can be verified")
+	}
+	return s.verifiedAt(w, r, s.queue.continueURL)
+}
+
+// verifiedAt is the same check against a named destination.
+//
+// Url is optional in this sdk, and omitting it skips the sub claim check: a
+// signature minted for one of our other endpoints would then be accepted here.
+// With two endpoints taking QStash messages, that stops being theoretical —
+// a timeout signature would drive a round, and a continue signature would
+// reject a refund.
+func (s *server) verifiedAt(w http.ResponseWriter, r *http.Request, url string) ([]byte, error) {
+	if s.queue == nil {
+		return nil, fmt.Errorf("no queue is configured, so no signature can be verified")
+	}
+	if url == "" {
+		return nil, fmt.Errorf("no destination to verify the signature against")
 	}
 
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
@@ -213,10 +275,7 @@ func (s *server) verified(w http.ResponseWriter, r *http.Request) ([]byte, error
 	err = s.queue.receiver.Verify(qstash.VerifyOptions{
 		Signature: r.Header.Get("Upstash-Signature"),
 		Body:      string(body),
-		// Url is optional in this sdk, and omitting it skips the sub claim
-		// check: a signature minted for one of our other endpoints would then
-		// be accepted here. It is cheap to set and expensive to leave out.
-		Url: s.queue.continueURL,
+		Url:       url,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("bad signature: %w", err)

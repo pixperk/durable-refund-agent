@@ -102,7 +102,7 @@ func (a *Agent) Run(ctx context.Context, engine *justonce.Ctx, ticket string) (s
 			// they would all claim the same name.
 			name := fmt.Sprintf("tool-%d-%d", turn, i)
 			result, err := justonce.Step(ctx, engine, name,
-				func() (string, error) { return a.call(tools.WithStepKey(ctx, engine.RunID+":"+name), c) })
+				func() (string, error) { return a.callGated(ctx, engine, name, c) })
 			if err != nil {
 				return "", fmt.Errorf("turn %d: %s: %w", turn, c.Function.Name, err)
 			}
@@ -111,6 +111,111 @@ func (a *Agent) Run(ctx context.Context, engine *justonce.Ctx, ticket string) (s
 	}
 
 	return "", fmt.Errorf("gave up after %d turns, last called %s", maxTurns, lastTool(msgs))
+}
+
+// callGated runs one tool call, pausing the run first if that particular call
+// is one a person has to authorise.
+//
+// It is called from inside the step, not before it, and that placement is the
+// point. Step returns a recorded result without calling this at all, so a
+// replayed round pays nothing: no database read, no call to the provider, and
+// no second look at a decision that was made days ago. Put the gate above the
+// step and every round of every run re-asks a question it already answered.
+func (a *Agent) callGated(ctx context.Context, engine *justonce.Ctx, step string, c llm.ToolCall) (string, error) {
+	stepCtx := tools.WithStepKey(ctx, engine.RunID+":"+step)
+
+	tl, known := a.tools.Lookup(c.Function.Name)
+	if !known || tl.NeedsApproval == nil {
+		return a.call(stepCtx, c)
+	}
+
+	// Arguments is a JSON document carried as a string, which is how both
+	// OpenAI and Groq send it.
+	ap, err := tl.NeedsApproval(stepCtx, json.RawMessage(c.Function.Arguments))
+	if err != nil {
+		return "", err
+	}
+
+	// a person already said no to this scope in this run, so anything further
+	// on it goes back to a person whatever the amount. Without this, "no" is
+	// only no to the request that was refused: a run came back four seconds
+	// after a rejection and refunded a smaller slice of the same order, and
+	// every rule involved was satisfied.
+	if ap.Scope != "" && !ap.Needed {
+		refused, err := justonce.Refused(ctx, engine, ap.Scope)
+		if err != nil {
+			return "", err
+		}
+		if refused {
+			ap.Needed = true
+			ap.Why = "a person has already refused a refund on " + ap.Scope +
+				", so anything further on it needs a person too"
+		}
+	}
+
+	if !ap.Needed {
+		return a.call(stepCtx, c)
+	}
+	why := ap.Why
+
+	// the event is named after the step, so it is as deterministic as the step
+	// is. Two refunds in one run are two steps and therefore two decisions,
+	// and a person approving one has not approved the other.
+	decision, err := justonce.WaitForEvent(ctx, engine, "approval-"+step, why)
+	if err != nil {
+		// ErrSuspended included: nothing is recorded, the round ends, and the
+		// run waits exactly here until somebody decides.
+		return "", err
+	}
+
+	var d struct {
+		Decision string `json:"decision"`
+		By       string `json:"by"`
+		Note     string `json:"note"`
+	}
+	if err := json.Unmarshal(decision, &d); err != nil {
+		return "", fmt.Errorf("the decision recorded for %s is not readable: %w", step, err)
+	}
+	if d.Decision != "approved" {
+		// remembered against the scope before the model is told, because the
+		// next thing the model does with a refusal is look for a way to be
+		// helpful anyway.
+		if ap.Scope != "" {
+			if err := justonce.Refuse(ctx, engine, ap.Scope); err != nil {
+				return "", err
+			}
+		}
+
+		// a refusal rather than an error. the model has to be able to read
+		// this and tell the customer, which is the whole reason a rejection
+		// goes back into the conversation instead of ending the run.
+		return refused(d, why)
+	}
+
+	// the decision travels with the call. The tool enforces the same
+	// threshold the gate above just cleared, and without being told it would
+	// refuse a refund a person has already authorised.
+	return a.call(tools.WithApproval(stepCtx, d.By), c)
+}
+
+// refused is what the model sees when a person said no. It carries who and why
+// so the email the model writes can say something truthful.
+func refused(d struct {
+	Decision string `json:"decision"`
+	By       string `json:"by"`
+	Note     string `json:"note"`
+}, why string) (string, error) {
+	out, err := json.Marshal(map[string]string{
+		"error":    "this was not approved, so it was not done",
+		"decision": d.Decision,
+		"by":       d.By,
+		"note":     d.Note,
+		"because":  why,
+	})
+	if err != nil {
+		return "", fmt.Errorf("encoding the rejection: %w", err)
+	}
+	return string(out), nil
 }
 
 // usable reports whether a response is one the loop can act on.

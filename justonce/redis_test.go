@@ -542,3 +542,106 @@ func TestOnlyOneCallerTakesTheRedisLock(t *testing.T) {
 		t.Errorf("%d of %d callers took the lock, want exactly 1", held, n)
 	}
 }
+
+// TestRedisSetOnceWritesOnlyTheFirstValue is the Lua script, against a real
+// server. The in-memory store proves the semantics; only this proves the
+// script, and the script is what runs in production.
+func TestRedisSetOnceWritesOnlyTheFirstValue(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	f := newFixture(t, time.Hour)
+
+	created, err := f.store.SetOnce(ctx, f.runID, EventName("approval"),
+		json.RawMessage(`{"decision":"approved"}`))
+	if err != nil {
+		t.Fatalf("first SetOnce: %v", err)
+	}
+	if !created {
+		t.Fatal("the first writer was told it lost")
+	}
+
+	created, err = f.store.SetOnce(ctx, f.runID, EventName("approval"),
+		json.RawMessage(`{"decision":"rejected"}`))
+	if err != nil {
+		t.Fatalf("second SetOnce: %v", err)
+	}
+	if created {
+		t.Fatal("the second writer was told it won: a timer could overwrite a human's approval")
+	}
+
+	raw, ok, err := f.store.Get(ctx, f.runID, EventName("approval"))
+	if err != nil || !ok {
+		t.Fatalf("reading the event back: ok=%v err=%v", ok, err)
+	}
+	if string(raw) != `{"decision":"approved"}` {
+		t.Errorf("stored %s, want the first decision to stand", raw)
+	}
+}
+
+// TestRedisSetOnceGivesTheEventATTL guards against an event outliving the run
+// it belongs to. Every other key this store writes expires, and a decision
+// that never does is a key nobody will ever look at again and a bill that
+// never stops.
+func TestRedisSetOnceGivesTheEventATTL(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	f := newFixture(t, time.Hour)
+
+	if _, err := f.store.SetOnce(ctx, f.runID, EventName("approval"),
+		json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("SetOnce: %v", err)
+	}
+
+	ttl, err := f.rdb.PTTL(ctx, stepKey(f.runID, EventName("approval"))).Result()
+	if err != nil {
+		t.Fatalf("PTTL: %v", err)
+	}
+	if ttl <= 0 {
+		t.Fatalf("ttl = %v, want the store's ttl: an event with no expiry never leaves", ttl)
+	}
+	if ttl > time.Hour {
+		t.Errorf("ttl = %v, longer than the store's hour", ttl)
+	}
+}
+
+// TestRedisSetOnceUnderConcurrency is the race the script exists for, run
+// against a real server where it is a real race.
+func TestRedisSetOnceUnderConcurrency(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	f := newFixture(t, time.Hour)
+
+	const writers = 20
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		wins int
+	)
+
+	for i := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			created, err := f.store.SetOnce(ctx, f.runID, EventName("approval"),
+				json.RawMessage(fmt.Sprintf(`{"writer":%d}`, i)))
+			if err != nil {
+				t.Errorf("SetOnce: %v", err)
+				return
+			}
+			if created {
+				mu.Lock()
+				wins++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if wins != 1 {
+		t.Errorf("%d writers were told they won, want exactly 1", wins)
+	}
+}

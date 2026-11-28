@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/pixperk/durable-refund-agent/justonce"
 	"github.com/pixperk/durable-refund-agent/llm"
 )
 
@@ -67,13 +68,13 @@ func (s *server) handleContinue(w http.ResponseWriter, r *http.Request) {
 		RunID string `json:"run_id"`
 	}
 	if err := json.Unmarshal(body, &msg); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad body"})
+		writeDead(w, "bad body")
 		return
 	}
 	if !runIDPattern.MatchString(msg.RunID) {
 		// a signed message with a bad run id is our own publisher gone wrong,
 		// so it is a 400: retrying it would fail the same way three times.
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad run_id"})
+		writeDead(w, "bad run_id")
 		return
 	}
 
@@ -105,6 +106,29 @@ func (s *server) handleContinue(w http.ResponseWriter, r *http.Request) {
 			"error": "this run is already being worked on",
 			"req":   reqID,
 			"run":   msg.RunID,
+		})
+
+	case errors.Is(err, justonce.ErrSuspended):
+		// the one 2xx in this switch that publishes nothing.
+		//
+		// Every other arm either finished the run or owes it a successor. This
+		// one owes it nothing: the run is sitting in Redis waiting for a
+		// person, and a continue published here would arrive to the same
+		// suspension and publish another, forever.
+		//
+		// What does owe something is the timer. A run nobody decides on must
+		// not wait for ever, so the first round to suspend on an event
+		// publishes one delayed message that will reject it.
+		var suspended *justonce.SuspendedError
+		if errors.As(err, &suspended) {
+			s.scheduleTimeout(ctx, log, msg.RunID, suspended.Event)
+		}
+
+		log.Info("run suspended, waiting for a decision", "err", err)
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status": "waiting for approval",
+			"req":    reqID,
+			"run":    msg.RunID,
 		})
 
 	case errors.Is(err, llm.ErrRateLimited):

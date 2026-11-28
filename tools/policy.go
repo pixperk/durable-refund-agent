@@ -22,11 +22,25 @@ const ApprovalThreshold = 200000
 // charges are always refundable" is a statement about refundability that never
 // identifies which charges are duplicates, and against an order charged three
 // times a model reads it as licence to refund all three.
+//
+// It also tells the model to ask for a large refund rather than to stop, and
+// that wording is load bearing. Written as a prohibition, a well behaved model
+// reads it as "do not call the tool", declines by itself, and emails the
+// customer that the refund has been escalated. Nothing has been escalated: no
+// approval is pending, no run is suspended, and nobody will ever be asked. The
+// polite refusal is a lie the customer acts on by waiting.
+//
+// Written as an instruction to go ahead, the tool decides instead, the run
+// suspends on a real approval, and the escalation the email describes is one
+// that exists.
 var Policy = fmt.Sprintf(
 	"an order should carry exactly one charge for its amount. any further charges for the "+
 		"same order are duplicates. only the surplus is refundable: what was charged, less what "+
-		"the order is worth, less what has already been refunded. a refund needs human approval "+
-		"when it would take the total refunded on an order above %d paise.", ApprovalThreshold)
+		"the order is worth, less what has already been refunded. a refund above %d paise is not "+
+		"yours to decide, but it is still yours to ask for: issue it as you would any other, and "+
+		"it will be held for a person to approve or reject before any money moves. you will be "+
+		"told what they decided. never tell a customer a refund has been escalated unless you "+
+		"asked for it and were told it is waiting.", ApprovalThreshold)
 
 // GetRefundPolicy returns the policy as plain text. It is the one tool that does
 // not answer in JSON: the policy is prose written for a model to read, and

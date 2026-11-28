@@ -122,10 +122,11 @@ func (m *fakeModel) count() int {
 // fakePublisher records what would have been published, and how long each
 // message was asked to wait.
 type fakePublisher struct {
-	mu    sync.Mutex
-	runs  []string
-	waits []time.Duration
-	err   error
+	mu       sync.Mutex
+	runs     []string
+	waits    []time.Duration
+	timeouts []timeoutMessage
+	err      error
 }
 
 func (f *fakePublisher) publishContinue(runID string, wait time.Duration) (string, error) {
@@ -151,6 +152,31 @@ func (f *fakePublisher) delays() []time.Duration {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]time.Duration(nil), f.waits...)
+}
+
+func (f *fakePublisher) publishTimeout(runID, event string, after time.Duration) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.err != nil {
+		return "", f.err
+	}
+	f.timeouts = append(f.timeouts, timeoutMessage{RunID: runID, Event: event, After: after})
+	return "msg_timeout_" + runID, nil
+}
+
+// scheduled returns the timers published, in order. The count is the
+// interesting part: one suspension must not queue several rejections.
+func (f *fakePublisher) scheduled() []timeoutMessage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]timeoutMessage(nil), f.timeouts...)
+}
+
+type timeoutMessage struct {
+	RunID string
+	Event string
+	After time.Duration
 }
 
 type serverOpts struct {

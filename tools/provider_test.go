@@ -807,3 +807,73 @@ func TestARefundIsRefusedWhenTheOrderOrChargeDoesNotMatch(t *testing.T) {
 		})
 	}
 }
+
+// TestAnApprovedRefundIsNotRefusedAgain is the bug a live run found, pinned.
+//
+// The threshold is enforced twice: the agent asks before the work and suspends
+// the run, and this tool asks again before the request. A person approved a
+// 5000000 paise refund, the run resumed, and the tool refused it anyway
+// because it had never heard of the decision. The run reported done, the
+// inspector reported approved, and the money stayed where it was.
+func TestAnApprovedRefundIsNotRefusedAgain(t *testing.T) {
+	t.Parallel()
+
+	// an order worth 5000000 charged twice: 5000000 of surplus, far above the
+	// threshold, so the agent would have suspended on it.
+	p, s := newSurplusStub(t, []string{
+		`{"id":"ch_3","kind":"charge","order_id":"9102","amount_paise":5000000}`,
+		`{"id":"ch_4","kind":"charge","order_id":"9102","amount_paise":5000000}`,
+	})
+	tl := IssueRefund(p, ordersWorth(t, newOrdersDB(t), "9102", 5000000))
+	args := json.RawMessage(`{"order_id":"9102","charge_id":"ch_4","amount_paise":5000000}`)
+
+	// without the decision, it is held.
+	held, err := tl.Run(stepCtx("run_1:tool-9-0"), args)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(held, `"error"`) {
+		t.Fatalf("a refund over the threshold was issued with nobody's approval: %s", held)
+	}
+	if n := s.count(); n != 0 {
+		t.Fatalf("%d refunds reached the provider before anyone approved", n)
+	}
+
+	// with it, it goes through.
+	ctx := WithApproval(stepCtx("run_1:tool-9-0"), "yash")
+	got, err := tl.Run(ctx, args)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if strings.Contains(got, `"error"`) {
+		t.Fatalf("a refund a person approved was refused anyway: %s", got)
+	}
+	if n := s.count(); n != 1 {
+		t.Errorf("%d refunds reached the provider, want 1", n)
+	}
+}
+
+// TestAnApprovalCannotAuthoriseMoneyThatIsNotOwed is the boundary of what a
+// person may decide. The threshold limits the agent's authority and a human
+// has more of it; the surplus is arithmetic and nobody has authority over it.
+func TestAnApprovalCannotAuthoriseMoneyThatIsNotOwed(t *testing.T) {
+	t.Parallel()
+
+	// charged once for what it is worth: nothing is surplus.
+	p, s := newSurplusStub(t, []string{
+		`{"id":"ch_1","kind":"charge","order_id":"9104","amount_paise":5000000}`,
+	})
+	tl := IssueRefund(p, ordersWorth(t, newOrdersDB(t), "9104", 5000000))
+
+	ctx := WithApproval(stepCtx("run_1:tool-9-0"), "yash")
+	got, err := tl.Run(ctx, json.RawMessage(`{"order_id":"9104","charge_id":"ch_1","amount_paise":5000000}`))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(got, `"error"`) {
+		t.Fatalf("an approval was allowed to refund money the customer never overpaid: %s", got)
+	}
+	if n := s.count(); n != 0 {
+		t.Errorf("%d refunds reached the provider, want 0", n)
+	}
+}

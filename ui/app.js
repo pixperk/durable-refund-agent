@@ -37,7 +37,10 @@ function stale(isStale, message) {
 function pill(status) {
   const span = document.createElement('span');
   span.className = `pill ${status}`;
-  span.textContent = status === 'running' ? 'running' : status === 'done' ? 'done' : 'waiting';
+  span.textContent = status === 'running' ? 'running'
+    : status === 'done' ? 'done'
+    : status === 'blocked' ? 'needs approval'
+    : 'waiting';
   return span;
 }
 
@@ -254,8 +257,81 @@ function renderRun(data) {
     renderTimeline(data.steps);
   }
 
+  renderApprovals(data);
   renderLedger(data.ledger);
   renderMail(data.emails);
+}
+
+// ---------- approvals ----------
+
+function renderApprovals(data) {
+  const box = el('approvals');
+  const body = el('pending-body');
+  const waiting = data.waiting || [];
+
+  // hidden entirely when there is nothing to decide. a panel that is usually
+  // empty is a panel people stop reading.
+  box.hidden = waiting.length === 0;
+  body.replaceChildren();
+
+  for (const item of waiting) {
+    const li = document.createElement('li');
+
+    const head = document.createElement('div');
+    head.className = 'pending-head';
+
+    const name = document.createElement('span');
+    name.className = 'step-name';
+    name.textContent = item.event;
+    head.append(name);
+
+    const why = document.createElement('p');
+    why.className = 'step-sum';
+    why.textContent = item.why || 'this needs a decision before the run can go on';
+
+    const actions = document.createElement('div');
+    actions.className = 'pending-actions';
+
+    const note = document.createElement('input');
+    note.placeholder = 'note, optional';
+    note.className = 'note-input';
+
+    const approve = document.createElement('button');
+    approve.textContent = 'Approve';
+    approve.addEventListener('click', () => decide(data.run_id, item.event, 'approved', note.value, approve));
+
+    const reject = document.createElement('button');
+    reject.className = 'ghost';
+    reject.textContent = 'Reject';
+    reject.addEventListener('click', () => decide(data.run_id, item.event, 'rejected', note.value, reject));
+
+    actions.append(note, approve, reject);
+    li.append(head, why, actions);
+    body.append(li);
+  }
+}
+
+async function decide(runID, event, verdict, note, button) {
+  // disabled immediately: the first decision wins at the server, and a second
+  // click would come back 409 and look like a bug rather than the rule.
+  for (const b of button.parentElement.querySelectorAll('button')) b.disabled = true;
+
+  try {
+    const res = await fetch(`/runs/${runID}/approve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ event, decision: verdict, by: 'inspector', note }),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      button.parentElement.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+      alert(body.error || `rejected with ${res.status}`);
+      return;
+    }
+    tick();
+  } catch (err) {
+    alert(err.message);
+  }
 }
 
 function rupees(paise) {

@@ -118,10 +118,16 @@ func run() error {
 			"deadline for one round, imitating a serverless limit")
 		stepTTL = flag.Duration("step-ttl", justonce.DefaultTTL,
 			"how long a step result lives in redis; must exceed the longest a run can take")
+		approvalFor = flag.Duration("approval-window", approvalWindow,
+			"how long a run waits for a person before the timer rejects it")
 	)
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+
+	// a day is right in production and useless in a demo, where the whole
+	// point is to watch the timer fire.
+	approvalWindow = *approvalFor
 
 	db, err := openOrders(*dbPath)
 	if err != nil {
@@ -180,7 +186,16 @@ func run() error {
 		// refunds and cannot verify a signature is an endpoint anyone who
 		// learns the url can drive.
 		mux.HandleFunc("POST /runs/continue", s.handleContinue)
+		// the timer's half of the approval race. Signed like any other
+		// delivery, and verified against its own url rather than the
+		// continue endpoint's.
+		mux.HandleFunc("POST /runs/timeout", s.handleTimeout)
 	}
+
+	// a person's half. Not signed by QStash, because a person is not QStash:
+	// this is the endpoint the inspector's buttons call, and in anything real
+	// it is the one that would sit behind your staff login.
+	mux.HandleFunc("POST /runs/{id}/approve", s.handleApprove)
 
 	// the inspector. read only, and it reads the same store the engine writes,
 	// so there is nothing for the page to disagree with.
@@ -215,6 +230,7 @@ func run() error {
 		"round_timeout", *timeout,
 		// which of the two shapes is running, in the line a screenshot shows.
 		"tickets", ticketMode(q),
+		"approval_window", approvalWindow,
 		// whether a key is set, never the key.
 		"api_key_set", apiKey != "",
 	)

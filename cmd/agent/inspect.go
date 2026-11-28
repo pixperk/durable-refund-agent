@@ -45,8 +45,28 @@ type runView struct {
 	Steps  []stepView `json:"steps"`
 	Answer string     `json:"answer,omitempty"`
 
+	// Waiting is the decisions this run is stopped on, and Decided is the ones
+	// already made. A run with an entry in Waiting and none in Decided is one
+	// a person has to look at.
+	Waiting []waitingView `json:"waiting"`
+	Decided []decidedView `json:"decided"`
+
 	Ledger json.RawMessage `json:"ledger,omitempty"`
 	Emails json.RawMessage `json:"emails,omitempty"`
+}
+
+// waitingView is one approval a person could act on. Why is the whole reason
+// this is useful: "run_42 is waiting" is not something anyone can decide.
+type waitingView struct {
+	Event string `json:"event"`
+	Why   string `json:"why,omitempty"`
+}
+
+type decidedView struct {
+	Event    string `json:"event"`
+	Decision string `json:"decision"`
+	By       string `json:"by,omitempty"`
+	Note     string `json:"note,omitempty"`
 }
 
 type runSummary struct {
@@ -91,9 +111,10 @@ func (s *server) handleAPIRuns(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		waiting, decided := approvalsOf(steps)
 		out = append(out, runSummary{
 			RunID:  id,
-			Status: statusOf(steps, locked),
+			Status: statusOf(steps, locked, len(waiting) > len(decided)),
 			Steps:  len(steps),
 			Ticket: ticketText(steps),
 		})
@@ -157,13 +178,17 @@ func (s *server) handleAPIRun(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	waiting, decided := approvalsOf(steps)
+
 	out := runView{
-		RunID:  runID,
-		Status: statusOf(steps, locked),
-		Steps:  views,
-		Answer: answerOf(steps),
-		Ledger: s.sidecar(ctx, s.providerURL+"/ledger"),
-		Emails: s.sidecar(ctx, s.mailerURL+"/emails"),
+		RunID:   runID,
+		Status:  statusOf(steps, locked, len(waiting) > len(decided)),
+		Steps:   views,
+		Answer:  answerOf(steps),
+		Waiting: waiting,
+		Decided: decided,
+		Ledger:  s.sidecar(ctx, s.providerURL+"/ledger"),
+		Emails:  s.sidecar(ctx, s.mailerURL+"/emails"),
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -200,14 +225,63 @@ func (s *server) sidecar(ctx context.Context, url string) json.RawMessage {
 //
 // The lock is the only live signal there is: it means an invocation is working
 // on this run right now. Everything else is inference from the steps.
-func statusOf(steps map[string]json.RawMessage, locked bool) string {
+func statusOf(steps map[string]json.RawMessage, locked, needsApproval bool) string {
 	switch {
 	case locked:
 		return "running"
 	case answerOf(steps) != "":
 		return "done"
+	case needsApproval:
+		// distinct from waiting on purpose. "waiting" means nothing has
+		// driven this run lately; "blocked" means nothing ever will until a
+		// person decides, and those call for different reactions.
+		return "blocked"
 	}
 	return "waiting"
+}
+
+// approvalsOf splits a run's approval markers into the ones still open and the
+// ones already settled.
+//
+// Both live in the step map, which is why the inspector needs no second read:
+// a pending marker is written when the run suspends, and the decision lands
+// next to it under a different prefix when somebody makes one.
+func approvalsOf(steps map[string]json.RawMessage) ([]waitingView, []decidedView) {
+	var waiting []waitingView
+	var decided []decidedView
+
+	for name, raw := range steps {
+		switch {
+		case strings.HasPrefix(name, justonce.PendingName("")):
+			event := strings.TrimPrefix(name, justonce.PendingName(""))
+
+			var marker struct {
+				Why string `json:"why"`
+			}
+			_ = json.Unmarshal(raw, &marker)
+
+			// an event with a decision beside it is settled, however it got
+			// settled, so it is not something to show a person a button for.
+			if _, done := steps[justonce.EventName(event)]; done {
+				continue
+			}
+			waiting = append(waiting, waitingView{Event: event, Why: marker.Why})
+
+		case strings.HasPrefix(name, justonce.EventName("")):
+			event := strings.TrimPrefix(name, justonce.EventName(""))
+
+			var d decidedView
+			if err := json.Unmarshal(raw, &d); err != nil {
+				continue
+			}
+			d.Event = event
+			decided = append(decided, d)
+		}
+	}
+
+	slices.SortFunc(waiting, func(a, b waitingView) int { return strings.Compare(a.Event, b.Event) })
+	slices.SortFunc(decided, func(a, b decidedView) int { return strings.Compare(a.Event, b.Event) })
+	return waiting, decided
 }
 
 // answerOf returns the final answer, if the run reached one.
