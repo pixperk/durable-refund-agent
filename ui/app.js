@@ -1,0 +1,388 @@
+// The run inspector's poll.
+//
+// One second, two endpoints, and a diff against what is already on screen. The
+// page is deliberately not re-rendered wholesale: a run page that reloads every
+// second loses your scroll position and whichever step you had expanded, which
+// makes the interesting moment the hardest one to watch.
+
+const POLL_MS = 1000;
+
+const el = (id) => document.getElementById(id);
+const show = (id) => { for (const v of ['view-runs', 'view-run', 'view-error']) el(v).hidden = v !== id; };
+
+// what the user has expanded, kept across polls.
+const opened = new Set();
+// steps already on screen, so a new one can be animated exactly once.
+let known = new Set();
+let historyView = 'timeline';
+let runID = null;
+
+function routeOf() {
+  const m = location.pathname.match(/^\/runs\/([A-Za-z0-9_-]{1,64})$/);
+  return m ? m[1] : null;
+}
+
+async function getJSON(path) {
+  const res = await fetch(path, { headers: { accept: 'application/json' } });
+  if (!res.ok) throw new Error(`${path} returned ${res.status}`);
+  return res.json();
+}
+
+function stale(isStale, message) {
+  el('live').classList.toggle('is-stale', isStale);
+  el('live-text').textContent = isStale ? 'no connection' : 'live';
+  if (isStale && message) el('error-text').textContent = message;
+}
+
+function pill(status) {
+  const span = document.createElement('span');
+  span.className = `pill ${status}`;
+  span.textContent = status === 'running' ? 'running' : status === 'done' ? 'done' : 'waiting';
+  return span;
+}
+
+// ---------- the run list ----------
+
+function renderRuns(data) {
+  const body = el('runs-body');
+  body.replaceChildren();
+
+  const runs = data.runs || [];
+  el('runs-empty').hidden = runs.length > 0;
+
+  for (const run of runs) {
+    const tr = document.createElement('tr');
+
+    const status = document.createElement('td');
+    status.append(pill(run.status));
+
+    const id = document.createElement('td');
+    const link = document.createElement('a');
+    link.href = `/runs/${run.run_id}`;
+    link.textContent = run.run_id;
+    id.append(link);
+
+    const steps = document.createElement('td');
+    steps.className = 'count';
+    steps.textContent = run.steps;
+
+    const said = document.createElement('td');
+    said.className = 'said';
+    said.textContent = run.ticket || '';
+
+    tr.append(status, id, steps, said);
+    body.append(tr);
+  }
+}
+
+// ---------- one run ----------
+
+function summarise(step) {
+  // a one-line gist, so the timeline is readable without expanding anything.
+  // the shapes are the engine's: a model response, a tool result, the ticket.
+  const v = step.value;
+  if (step.kind === 'ticket') return typeof v === 'string' ? v : JSON.stringify(v);
+
+  if (step.kind === 'model') {
+    const msg = v && v.choices && v.choices[0] && v.choices[0].message;
+    if (!msg) return 'no choices';
+    const calls = msg.tool_calls || [];
+    if (calls.length) return `asked for ${calls.map((c) => c.function.name).join(', ')}`;
+    return msg.content || 'empty reply';
+  }
+
+  if (typeof v === 'string') {
+    let parsed;
+    try {
+      parsed = JSON.parse(v);
+    } catch {
+      // a tool that answers in prose, like the refund policy.
+      return v.length > 150 ? `${v.slice(0, 150)}…` : v;
+    }
+    return describe(parsed, v);
+  }
+  return JSON.stringify(v);
+}
+
+// describe turns a tool result into one line. The shapes are the fake
+// services': a ledger is a list of entries with a kind, an order has an item,
+// an email has a recipient. Anything else falls back to its field names, which
+// is dull but never wrong.
+function describe(parsed, raw) {
+  if (Array.isArray(parsed)) {
+    if (!parsed.length) return 'nothing found';
+
+    // counting by kind is what makes the duplicate visible at a glance:
+    // "2 charges" on one order and "1 charge" on the others.
+    const kinds = parsed.map((entry) => entry && entry.kind).filter(Boolean);
+    if (kinds.length === parsed.length) {
+      const counts = new Map();
+      for (const kind of kinds) counts.set(kind, (counts.get(kind) || 0) + 1);
+      return [...counts].map(([kind, n]) => `${n} ${kind}${n === 1 ? '' : 's'}`).join(', ');
+    }
+    return `${parsed.length} entries`;
+  }
+
+  if (parsed === null || typeof parsed !== 'object') return String(parsed);
+
+  if (parsed.error) return `refused: ${parsed.error}`;
+  if (parsed.kind && parsed.id) return `${parsed.kind} ${parsed.id}`;
+  if (parsed.to && parsed.id) return `sent to ${parsed.to}`;
+  if (parsed.item) return `${parsed.item}${parsed.status ? `, ${parsed.status}` : ''}`;
+
+  const keys = Object.keys(parsed);
+  return keys.length ? keys.slice(0, 6).join(', ') : raw;
+}
+
+function renderTimeline(steps) {
+  const list = el('timeline');
+  const seen = new Set();
+  list.replaceChildren();
+
+  for (const step of steps) {
+    seen.add(step.name);
+
+    const li = document.createElement('li');
+    li.className = `kind-${step.kind}`;
+
+    const top = document.createElement('div');
+    top.className = 'step-top';
+
+    const name = document.createElement('span');
+    name.className = 'step-name';
+    name.textContent = step.name;
+
+    const kind = document.createElement('span');
+    kind.className = 'step-kind';
+    kind.textContent = step.kind;
+
+    top.append(name, kind);
+
+    const sum = document.createElement('p');
+    sum.className = 'step-sum';
+    sum.textContent = summarise(step);
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'step-open';
+    const isOpen = opened.has(step.name);
+    toggle.textContent = isOpen ? '− hide result' : '+ show result';
+
+    const pre = document.createElement('pre');
+    pre.className = 'step-json';
+    pre.textContent = JSON.stringify(step.value, null, 2);
+    pre.hidden = !isOpen;
+
+    toggle.addEventListener('click', () => {
+      pre.hidden = !pre.hidden;
+      toggle.textContent = pre.hidden ? '+ show result' : '− hide result';
+      if (pre.hidden) opened.delete(step.name);
+      else opened.add(step.name);
+    });
+
+    li.append(top, sum, toggle, pre);
+    list.append(li);
+  }
+
+  known = seen;
+}
+
+function renderCompact(steps) {
+  const list = el('timeline');
+  list.replaceChildren();
+
+  // group each model call with the tools it asked for: one turn of the loop.
+  const turns = new Map();
+  for (const step of steps) {
+    const turn = step.turn ?? 0;
+    if (!turns.has(turn)) turns.set(turn, []);
+    turns.get(turn).push(step);
+  }
+
+  for (const [turn, group] of turns) {
+    const box = document.createElement('div');
+    box.className = 'turn';
+
+    const head = document.createElement('h3');
+    head.textContent = turn === 0 ? 'ticket' : `turn ${turn}`;
+
+    const ul = document.createElement('ul');
+    for (const step of group) {
+      const li = document.createElement('li');
+      const b = document.createElement('b');
+      b.textContent = step.name;
+      li.append(b, document.createTextNode(` — ${summarise(step)}`));
+      ul.append(li);
+    }
+
+    box.append(head, ul);
+    list.append(box);
+  }
+}
+
+function renderRun(data) {
+  el('run-id').textContent = data.run_id;
+  el('run-steps').textContent = data.steps.length;
+  el('run-models').textContent = data.steps.filter((s) => s.kind === 'model').length;
+  el('run-tools').textContent = data.steps.filter((s) => s.kind === 'tool').length;
+
+  const status = el('run-status');
+  status.replaceChildren(pill(data.status));
+
+  const ticket = data.steps.find((s) => s.kind === 'ticket');
+  el('io-input').textContent = ticket ? summarise(ticket) : 'no ticket recorded';
+
+  const answer = el('io-output');
+  if (data.answer) {
+    answer.textContent = data.answer;
+    answer.classList.remove('pending');
+  } else {
+    answer.textContent = 'Not available until the run finishes.';
+    answer.classList.add('pending');
+  }
+
+  el('history-json').hidden = historyView !== 'json';
+  el('timeline').hidden = historyView === 'json';
+
+  if (historyView === 'json') {
+    const asObject = {};
+    for (const step of data.steps) asObject[step.name] = step.value;
+    el('history-json').textContent = JSON.stringify(asObject, null, 2);
+  } else if (historyView === 'compact') {
+    renderCompact(data.steps);
+  } else {
+    renderTimeline(data.steps);
+  }
+
+  renderLedger(data.ledger);
+  renderMail(data.emails);
+}
+
+function rupees(paise) {
+  return `₹${(paise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function renderLedger(ledger) {
+  const body = el('ledger-body');
+  body.replaceChildren();
+
+  if (!ledger || !ledger.length) {
+    el('ledger-net').textContent = 'provider not reachable';
+    return;
+  }
+
+  let net = 0;
+  for (const row of ledger) {
+    net += row.kind === 'refund' ? -row.amount_paise : row.amount_paise;
+
+    const tr = document.createElement('tr');
+    const kind = document.createElement('td');
+    kind.className = `kind-${row.kind}`;
+    kind.textContent = `${row.kind} ${row.id}`;
+
+    const amt = document.createElement('td');
+    amt.className = 'amt';
+    amt.textContent = (row.kind === 'refund' ? '−' : '') + rupees(row.amount_paise);
+
+    tr.append(kind, amt);
+    body.append(tr);
+  }
+
+  const refunds = ledger.filter((r) => r.kind === 'refund').length;
+  el('ledger-net').textContent = `net ${rupees(net)} · ${refunds} refund${refunds === 1 ? '' : 's'}`;
+}
+
+function renderMail(emails) {
+  const body = el('mail-body');
+  body.replaceChildren();
+
+  if (!emails || !emails.length) {
+    const li = document.createElement('li');
+    li.className = 'subj';
+    li.textContent = 'nothing sent';
+    body.append(li);
+    return;
+  }
+
+  for (const mail of emails) {
+    const li = document.createElement('li');
+    const to = document.createElement('div');
+    to.className = 'to';
+    to.textContent = mail.to;
+    const subj = document.createElement('div');
+    subj.className = 'subj';
+    subj.textContent = mail.subject;
+    li.append(to, subj);
+    body.append(li);
+  }
+}
+
+// ---------- wiring ----------
+
+function crumbs() {
+  const nav = el('crumbs');
+  nav.replaceChildren();
+  if (!runID) return;
+
+  const link = document.createElement('a');
+  link.href = '/';
+  link.textContent = 'runs';
+  nav.append(link, document.createTextNode(` / ${runID}`));
+}
+
+async function tick() {
+  try {
+    if (runID) {
+      renderRun(await getJSON(`/api/runs/${runID}`));
+      show('view-run');
+    } else {
+      renderRuns(await getJSON('/api/runs'));
+      show('view-runs');
+    }
+    stale(false);
+  } catch (err) {
+    stale(true, err.message);
+    // the last good render stays on screen: blanking the page on one failed
+    // poll hides the thing you were watching for.
+    if (!known.size && !el('runs-body').childElementCount) show('view-error');
+  }
+}
+
+el('ticket-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const note = el('ticket-note');
+  note.textContent = '';
+
+  try {
+    const res = await fetch('/tickets', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ run_id: el('ticket-run').value, message: el('ticket-msg').value }),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      note.textContent = body.error || `rejected with ${res.status}`;
+      return;
+    }
+    location.href = `/runs/${body.run}`;
+  } catch (err) {
+    note.textContent = err.message;
+  }
+});
+
+for (const tab of document.querySelectorAll('.tab')) {
+  tab.addEventListener('click', () => {
+    historyView = tab.dataset.view;
+    for (const other of document.querySelectorAll('.tab')) other.classList.toggle('is-on', other === tab);
+    tick();
+  });
+}
+
+el('btn-raw').addEventListener('click', () => {
+  window.open(`/api/runs/${runID}`, '_blank');
+});
+
+runID = routeOf();
+crumbs();
+tick();
+setInterval(tick, POLL_MS);

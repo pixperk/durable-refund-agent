@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>justonce</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<!-- Inter is what Splice uses for interface text. Archivo carries a width axis,
+     which is the closest free stand-in for Söhne Breit's wide display weight.
+     Both fall back to system faces, so the page still reads with no network. -->
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400..700&family=Archivo:wdth,wght@100..125,500..800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+
+<header class="top">
+  <a class="brand" href="/">
+    <span class="mark"></span>
+    <span class="wordmark">justonce</span>
+  </a>
+  <nav class="crumbs" id="crumbs"></nav>
+  <div class="live" id="live" title="polling every second">
+    <span class="dot"></span><span id="live-text">live</span>
+  </div>
+</header>
+
+<main>
+  <!-- the run list -->
+  <section id="view-runs" hidden>
+    <h1 class="display">Runs</h1>
+    <p class="lede">Every run with a recorded ticket. A run is durable the moment this list can see it.</p>
+
+    <form class="ticket" id="ticket-form">
+      <input id="ticket-run" name="run_id" placeholder="run_id" autocomplete="off" spellcheck="false" required>
+      <input id="ticket-msg" name="message" placeholder="what the customer says" autocomplete="off" required>
+      <button type="submit">Start run</button>
+      <span class="form-note" id="ticket-note"></span>
+    </form>
+
+    <table class="runs">
+      <thead>
+        <tr><th>Status</th><th>Run</th><th>Steps</th><th>Ticket</th></tr>
+      </thead>
+      <tbody id="runs-body"></tbody>
+    </table>
+    <p class="empty" id="runs-empty" hidden>No runs yet. Start one above.</p>
+  </section>
+
+  <!-- one run -->
+  <section id="view-run" hidden>
+    <div class="run-head">
+      <div>
+        <h1 class="display" id="run-id">—</h1>
+        <dl class="meta">
+          <div><dt>Status</dt><dd id="run-status">—</dd></div>
+          <div><dt>Steps recorded</dt><dd id="run-steps">—</dd></div>
+          <div><dt>Model calls</dt><dd id="run-models">—</dd></div>
+          <div><dt>Tool calls</dt><dd id="run-tools">—</dd></div>
+        </dl>
+      </div>
+      <div class="run-actions">
+        <button id="btn-raw" class="ghost" type="button">View JSON</button>
+      </div>
+    </div>
+
+    <div class="io">
+      <article class="card">
+        <h2>Ticket</h2>
+        <p class="io-body" id="io-input">—</p>
+      </article>
+      <article class="card">
+        <h2>Answer</h2>
+        <p class="io-body" id="io-output">Not available until the run finishes.</p>
+      </article>
+    </div>
+
+    <div class="panes">
+      <section class="pane">
+        <div class="pane-head">
+          <h2>History</h2>
+          <div class="tabs" role="tablist">
+            <button class="tab is-on" data-view="timeline" role="tab">Timeline</button>
+            <button class="tab" data-view="compact" role="tab">Compact</button>
+            <button class="tab" data-view="json" role="tab">JSON</button>
+          </div>
+        </div>
+
+        <ol class="timeline" id="timeline"></ol>
+        <pre class="json" id="history-json" hidden></pre>
+        <p class="note">
+          Order comes from the step names, not from clocks: <code>ticket</code>,
+          <code>llm-1</code>, <code>tool-1-0</code>. That is the same property that
+          makes a replay find its own results.
+        </p>
+      </section>
+
+      <aside class="side">
+        <section class="pane">
+          <h2>Ledger</h2>
+          <table class="ledger"><tbody id="ledger-body"></tbody></table>
+          <p class="ledger-net" id="ledger-net"></p>
+        </section>
+
+        <section class="pane">
+          <h2>Mailbox</h2>
+          <ul class="mail" id="mail-body"></ul>
+        </section>
+      </aside>
+    </div>
+  </section>
+
+  <section id="view-error" hidden>
+    <h1 class="display">Not reachable</h1>
+    <p class="lede" id="error-text"></p>
+  </section>
+</main>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

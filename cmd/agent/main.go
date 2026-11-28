@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,6 +42,7 @@ import (
 	"github.com/pixperk/durable-refund-agent/justonce"
 	"github.com/pixperk/durable-refund-agent/llm"
 	"github.com/pixperk/durable-refund-agent/tools"
+	"github.com/pixperk/durable-refund-agent/ui"
 
 	_ "modernc.org/sqlite"
 )
@@ -89,6 +91,12 @@ type server struct {
 	// queue is nil when QSTASH_TOKEN is unset, and that nil is what selects
 	// stage 3 behaviour in handleTicket rather than a flag or a mode constant.
 	queue *queue
+
+	// the two fake services, read only by the inspector's side panes. The
+	// agent reaches the provider through a tool and the mailer through a tool;
+	// these are here so a page can show what those tools did.
+	providerURL string
+	mailerURL   string
 }
 
 func main() {
@@ -153,11 +161,13 @@ func run() error {
 	)
 
 	s := &server{
-		agent:   agent.New(llm.NewClient(*llmURL, *model, apiKey), reg),
-		store:   store,
-		timeout: *timeout,
-		lockTTL: *timeout + lockMargin,
-		queue:   q,
+		agent:       agent.New(llm.NewClient(*llmURL, *model, apiKey), reg),
+		store:       store,
+		timeout:     *timeout,
+		lockTTL:     *timeout + lockMargin,
+		queue:       q,
+		providerURL: strings.TrimSuffix(*provider, "/"),
+		mailerURL:   strings.TrimSuffix(*mailerURL, "/"),
 	}
 
 	mux := http.NewServeMux()
@@ -168,6 +178,12 @@ func run() error {
 		// learns the url can drive.
 		mux.HandleFunc("POST /runs/continue", s.handleContinue)
 	}
+
+	// the inspector. read only, and it reads the same store the engine writes,
+	// so there is nothing for the page to disagree with.
+	mux.HandleFunc("GET /api/runs", s.handleAPIRuns)
+	mux.HandleFunc("GET /api/runs/{id}", s.handleAPIRun)
+	mux.Handle("GET /", ui.Handler())
 
 	srv := &http.Server{
 		Handler:           mux,

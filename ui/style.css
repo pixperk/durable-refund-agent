@@ -1,0 +1,402 @@
+/* justonce run inspector.
+   Dark only.
+
+   Built against two rules borrowed from Vercel's interface language, because
+   they are what separates a tool from a dashboard:
+
+   1. Status colour exists only as a small dot. Never a filled badge, never a
+      tinted row. Chromatic information signals data, not decoration.
+   2. Nothing animates. No pulse, no fade-in, no lift on hover. State changes
+      are colour changes, and a page that blinks at you is a page you stop
+      trusting after the second hour of looking at it.
+
+   The one accent is Splice's blue. Everything else is grey. */
+
+:root {
+  --bg:        #08080b;
+  --bg-raised: #0e0e13;
+  --bg-sunken: #050507;
+  --bg-hover:  #16161d;
+
+  --line:      rgba(255, 255, 255, 0.08);
+  --line-soft: rgba(255, 255, 255, 0.045);
+
+  --ink:       #ededf0;
+  --ink-dim:   #8f8f9d;
+  --ink-faint: #5a5a68;
+
+  /* the only interactive colour on the page */
+  --blue:      #1253ff;
+  --blue-lift: #5a8bff;
+
+  /* status, used at dot scale and nowhere else */
+  --green:     #46a758;
+  --pink:      #ff8aa6;
+  --amber:     #ff990a;
+  --red:       #e5484d;
+
+  --ui:   'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  --disp: 'Archivo', 'Inter', system-ui, sans-serif;
+  --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* 6px for controls, 12px for cards, nothing in between */
+  --r:      6px;
+  --r-card: 12px;
+
+  /* shadow-as-border: no box-model cost, so nothing shifts when it changes */
+  --edge:      0 0 0 1px var(--line);
+  --edge-soft: 0 0 0 1px var(--line-soft);
+  --focus:     0 0 0 2px var(--bg), 0 0 0 4px var(--blue);
+}
+
+* { box-sizing: border-box; }
+
+html, body { margin: 0; padding: 0; }
+html { scrollbar-gutter: stable; }
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: 'liga' 1;
+}
+
+/* ---------- scrollbars ---------- */
+
+* { scrollbar-width: thin; scrollbar-color: #23232e transparent; }
+
+::-webkit-scrollbar { width: 11px; height: 11px; }
+::-webkit-scrollbar-track { background: transparent; }
+
+::-webkit-scrollbar-thumb {
+  background: #23232e;
+  background-clip: padding-box;
+  border: 3px solid transparent;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover { background: #33334a; background-clip: padding-box; }
+::-webkit-scrollbar-corner { background: transparent; }
+
+::selection { background: rgba(18, 83, 255, 0.4); color: #fff; }
+:focus-visible { outline: none; box-shadow: var(--focus); border-radius: var(--r); }
+
+/* ---------- chrome ---------- */
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  height: 56px;
+  padding: 0 24px;
+  background: var(--bg);
+  box-shadow: 0 1px 0 0 var(--line);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+
+.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; }
+
+.mark { width: 12px; height: 12px; border-radius: 3px; background: var(--blue); }
+
+.wordmark {
+  font-family: var(--disp);
+  font-variation-settings: 'wdth' 112, 'wght' 600;
+  font-size: 15px;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+}
+
+.crumbs { flex: 1; color: var(--ink-faint); font-family: var(--mono); font-size: 12px; }
+.crumbs a { color: var(--ink-dim); text-decoration: none; }
+.crumbs a:hover { color: var(--ink); }
+
+.live {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+}
+
+.live .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+.live.is-stale .dot { background: var(--red); }
+.live.is-stale { color: var(--red); }
+
+main { max-width: 1200px; margin: 0 auto; padding: 32px 24px 96px; }
+
+/* ---------- type ---------- */
+
+.display {
+  font-family: var(--disp);
+  font-variation-settings: 'wdth' 108, 'wght' 600;
+  font-size: 32px;
+  line-height: 1.1;
+  /* roughly -4%: dense and engineered at display size, normal below it */
+  letter-spacing: -0.04em;
+  margin: 0 0 8px;
+}
+
+.lede { color: var(--ink-dim); margin: 0 0 32px; max-width: 72ch; }
+
+h2 {
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  margin: 0 0 16px;
+}
+
+code, .mono { font-family: var(--mono); font-size: 0.92em; }
+
+.note { color: var(--ink-faint); font-size: 12px; margin: 20px 0 0; }
+.note code { color: var(--ink-dim); }
+
+.empty { color: var(--ink-faint); padding: 32px 0; }
+
+/* ---------- start form ---------- */
+
+.ticket { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 32px; }
+
+.ticket input {
+  height: 40px;
+  background: transparent;
+  border: none;
+  box-shadow: var(--edge);
+  border-radius: var(--r);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 13px;
+  padding: 0 12px;
+}
+
+.ticket input::placeholder { color: var(--ink-faint); }
+#ticket-run { width: 200px; }
+#ticket-msg { flex: 1; min-width: 280px; font-family: var(--ui); font-size: 14px; }
+.ticket input:focus { outline: none; box-shadow: 0 0 0 1px var(--blue); }
+
+button {
+  height: 40px;
+  font-family: var(--ui);
+  font-size: 14px;
+  font-weight: 500;
+  padding: 0 18px;
+  border-radius: var(--r);
+  border: none;
+  background: var(--blue);
+  color: #fff;
+  cursor: pointer;
+}
+
+button:hover { background: #2f68ff; }
+
+button.ghost { background: transparent; box-shadow: var(--edge); color: var(--ink-dim); }
+button.ghost:hover { background: var(--bg-hover); color: var(--ink); }
+
+.form-note { color: var(--red); font-size: 12px; font-family: var(--mono); }
+
+/* ---------- run list ---------- */
+
+table { width: 100%; border-collapse: collapse; }
+
+.runs th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  padding: 0 12px 12px;
+  box-shadow: inset 0 -1px 0 0 var(--line);
+}
+
+.runs td { padding: 14px 12px; box-shadow: inset 0 -1px 0 0 var(--line-soft); vertical-align: middle; }
+.runs tr:hover td { background: var(--bg-hover); }
+
+.runs a { color: var(--ink); text-decoration: none; font-family: var(--mono); font-size: 13px; }
+.runs a:hover { color: var(--blue-lift); }
+.runs .said { color: var(--ink-dim); max-width: 48ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.runs .count { font-family: var(--mono); font-size: 13px; color: var(--ink-dim); }
+
+/* ---------- status ----------
+   A dot and a word. No fill, no outline, no pill. The colour is the only
+   thing carrying the state, which is why nothing else on the page may use
+   these colours. */
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
+.pill::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+
+.pill.running { color: var(--blue-lift); }
+.pill.done    { color: var(--green); }
+.pill.idle    { color: var(--amber); }
+
+/* ---------- run header ---------- */
+
+.run-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; margin-bottom: 24px; }
+.run-head .display { font-family: var(--mono); font-size: 22px; font-weight: 500; letter-spacing: -0.01em; }
+
+.meta { display: flex; flex-wrap: wrap; gap: 32px; margin: 16px 0 0; }
+.meta div { margin: 0; }
+.meta dt { font-size: 11px; letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink-faint); }
+.meta dd { margin: 6px 0 0; font-family: var(--mono); font-size: 13px; color: var(--ink); }
+
+/* ---------- ticket / answer ---------- */
+
+.io { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 24px; }
+
+.card, .pane {
+  background: var(--bg-raised);
+  box-shadow: var(--edge);
+  border-radius: var(--r-card);
+  padding: 20px;
+}
+
+.io-body { margin: 0; color: var(--ink); }
+.io-body.pending { color: var(--ink-faint); }
+
+/* ---------- panes ---------- */
+
+.panes { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(300px, 1fr); gap: 12px; align-items: start; }
+.side { display: grid; gap: 12px; position: sticky; top: 80px; }
+
+.pane-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+.pane-head h2 { margin: 0; }
+
+.tabs { display: flex; gap: 2px; background: var(--bg-sunken); box-shadow: var(--edge-soft); border-radius: var(--r); padding: 3px; }
+
+.tab {
+  height: 26px;
+  background: transparent;
+  border: none;
+  color: var(--ink-faint);
+  font-size: 12px;
+  font-weight: 400;
+  padding: 0 12px;
+  border-radius: 4px;
+}
+
+.tab:hover { background: transparent; color: var(--ink-dim); }
+.tab.is-on { background: var(--bg-hover); color: var(--ink); }
+
+/* ---------- timeline ---------- */
+
+.timeline { list-style: none; margin: 0; padding: 0; }
+
+.timeline li {
+  position: relative;
+  padding: 0 0 20px 24px;
+  margin-left: 3px;
+  box-shadow: inset 1px 0 0 0 var(--line);
+}
+
+.timeline li:last-child { box-shadow: none; padding-bottom: 0; }
+
+.timeline li::before {
+  content: '';
+  position: absolute;
+  left: -3.5px;
+  top: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ink-faint);
+}
+
+/* the same rule as the status dots: colour at dot scale, and no glow */
+.timeline li.kind-ticket::before { background: var(--pink); }
+.timeline li.kind-model::before  { background: var(--blue-lift); }
+.timeline li.kind-tool::before   { background: var(--green); }
+
+.step-top { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.step-name { font-family: var(--mono); font-size: 13px; color: var(--ink); }
+
+.step-kind {
+  font-size: 10px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+}
+
+.step-sum { color: var(--ink-dim); font-size: 13px; margin: 6px 0 0; }
+
+.step-open {
+  height: auto;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 8px 0 0;
+  color: var(--ink-faint);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.step-open:hover { color: var(--blue-lift); background: none; }
+
+pre.json, pre.step-json {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--ink-dim);
+  background: var(--bg-sunken);
+  box-shadow: var(--edge-soft);
+  border-radius: var(--r);
+  padding: 14px;
+  margin: 10px 0 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  max-height: 340px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+pre.json { max-height: 620px; }
+
+/* ---------- compact ---------- */
+
+.turn { box-shadow: var(--edge-soft); border-radius: var(--r); padding: 14px; margin-bottom: 8px; }
+.turn h3 { font-family: var(--mono); font-size: 12px; font-weight: 400; color: var(--ink-dim); margin: 0 0 10px; }
+.turn ul { list-style: none; margin: 0; padding: 0; }
+.turn li { font-family: var(--mono); font-size: 12px; color: var(--ink-faint); padding: 3px 0; }
+.turn li b { color: var(--ink); font-weight: 500; }
+
+/* ---------- ledger and mail ---------- */
+
+.ledger td { padding: 8px 0; box-shadow: inset 0 -1px 0 0 var(--line-soft); font-family: var(--mono); font-size: 12px; }
+.ledger tr:last-child td { box-shadow: none; }
+.ledger .kind-charge { color: var(--ink-dim); }
+.ledger .kind-refund { color: var(--ink); }
+.ledger .amt { text-align: right; color: var(--ink); }
+
+.ledger-net { font-family: var(--mono); font-size: 12px; color: var(--ink-faint); margin: 14px 0 0; padding-top: 14px; box-shadow: inset 0 1px 0 0 var(--line); }
+
+.mail { list-style: none; margin: 0; padding: 0; }
+.mail li { padding: 10px 0; box-shadow: inset 0 -1px 0 0 var(--line-soft); font-size: 12px; }
+.mail li:last-child { box-shadow: none; }
+.mail .to { font-family: var(--mono); color: var(--ink); }
+.mail .subj { color: var(--ink-dim); }
+
+/* every number that sits in a column gets fixed-width digits, so a count
+   changing from 9 to 10 does not nudge the row */
+.count, .amt, .meta dd, .ledger td, .ledger-net { font-variant-numeric: tabular-nums; }
+
+@media (max-width: 900px) {
+  .panes, .io { grid-template-columns: 1fr; }
+  .side { position: static; }
+  .run-head { flex-direction: column; }
+}
