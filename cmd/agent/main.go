@@ -72,12 +72,13 @@ func main() {
 
 func run() error {
 	var (
-		addr     = flag.String("addr", ":8080", "listen address")
-		dbPath   = flag.String("db", "orders.db", "path to the orders database")
-		provider = flag.String("provider", "http://localhost:8081", "base url of the fake provider")
-		llmURL   = flag.String("llm", "http://localhost:8082/v1", "base url of the chat completions api")
-		model    = flag.String("model", "mock", "model name to send; openai/gpt-oss-20b against groq")
-		timeout  = flag.Duration("timeout", 10*time.Second,
+		addr      = flag.String("addr", ":8080", "listen address")
+		dbPath    = flag.String("db", "orders.db", "path to the orders database")
+		provider  = flag.String("provider", "http://localhost:8081", "base url of the fake provider")
+		mailerURL = flag.String("mailer", "http://localhost:8083", "base url of the fake email service")
+		llmURL    = flag.String("llm", "http://localhost:8082/v1", "base url of the chat completions api")
+		model     = flag.String("model", "mock", "model name to send; openai/gpt-oss-20b against groq")
+		timeout   = flag.Duration("timeout", 10*time.Second,
 			"deadline for one ticket, imitating a serverless limit")
 		stepTTL = flag.Duration("step-ttl", justonce.DefaultTTL,
 			"how long a step result lives in redis; must exceed the longest a run can take")
@@ -96,15 +97,6 @@ func run() error {
 	// history, in ps output, and in anything that logs a command line.
 	apiKey := os.Getenv("GROQ_API_KEY")
 
-	prov := tools.NewProviderClient(*provider, nil)
-	reg := tools.New(
-		tools.GetOrder(db),
-		tools.ListCharges(prov),
-		tools.GetRefundPolicy(),
-		tools.IssueRefund(prov),
-		tools.SendEmail(slog.Default()),
-	)
-
 	// the url comes from the environment for the same reason as the api key: a
 	// flag lands in shell history and in ps output, and this one carries the
 	// token that is also the password.
@@ -113,6 +105,17 @@ func run() error {
 		return err
 	}
 	defer closeStore()
+
+	prov := tools.NewProviderClient(*provider, nil)
+	reg := tools.New(
+		tools.GetOrder(db),
+		tools.ListCharges(prov),
+		tools.GetRefundPolicy(),
+		tools.IssueRefund(prov),
+		// send_email now has a downstream that deduplicates, exactly as
+		// issue_refund does, so it carries the same kind of key.
+		tools.SendEmail(slog.Default(), tools.NewMailerClient(*mailerURL, nil)),
+	)
 
 	s := &server{
 		agent:   agent.New(llm.NewClient(*llmURL, *model, apiKey), reg),
@@ -147,6 +150,7 @@ func run() error {
 		"addr", ln.Addr().String(),
 		"db", *dbPath,
 		"provider", *provider,
+		"mailer", *mailerURL,
 		"llm", *llmURL,
 		"model", *model,
 		"ticket_timeout", *timeout,

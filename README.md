@@ -7,10 +7,11 @@ Go · Upstash Redis · QStash, with an Upstash Workflow comparison at the end.
 
 > **Status: under construction.** The engine is built in stages, each tagged
 > `stage-0` through `stage-7`, so you can check out any point in the story.
-> Stage 2 runs end to end: steps are memoized in Upstash Redis, so a retry under
-> the same `run_id` resumes after a restart, and on a different instance that
-> has never seen the run. Set `REDIS_URL` to get that; leave it unset and the
-> store is a map in one process, which is stage 1.
+> Stage 3 runs end to end. Steps are memoized in Upstash Redis, so a retry under
+> the same `run_id` resumes after a restart and on an instance that has never
+> seen the run. A refund and an email each carry an idempotency key derived
+> from the step, so a side effect that happened but was never recorded is not
+> repeated. And a run lock means two attempts of one run cannot execute at once.
 
 ## What is here now
 
@@ -19,10 +20,12 @@ Go · Upstash Redis · QStash, with an Upstash Workflow comparison at the end.
 | `provider/` | A fake payment provider: an append-only ledger, plus the idempotency rules a real one enforces |
 | `llm/` | The chat-completions wire format. Knows nothing about tools, the database or the agent loop |
 | `tools/` | The five functions the agent can run: `get_order`, `list_charges`, `get_refund_policy`, `issue_refund`, `send_email` |
-| `justonce/` | The engine. `Step` memoizes a step against a `Store`; `MemoryStore` is stage 1, `RedisStore` is stage 2 |
+| `justonce/` | The engine. `Step` memoizes a step against a `Store`, which also carries the run lock. `MemoryStore` is stage 1, `RedisStore` is stage 2 |
 | `agent/` | The loop. The only package importing both `llm` and `tools` |
 | `cmd/provider/` | Serves the fake provider, with flags for each way it can misbehave |
 | `cmd/mockllm/` | A deterministic stand-in for a chat-completions API, so demos repeat exactly |
+| `mailer/` | A fake transactional email service, modelled on Resend: idempotency keys, 24h retention, 409 on a key reused with a different payload |
+| `cmd/mailer/` | Serves the fake mailer, with flags for each way it can misbehave |
 | `cmd/seed/` | Creates `orders.db` and the two charges that make up the order #4512 case |
 | `cmd/agent/` | `POST /tickets`, running the whole loop inline under a deadline |
 
@@ -43,7 +46,7 @@ Every demo here is a claim about which of these repeated.
 | 7 | `llm-4` | Model asks to refund `ch_2` |
 | 8 | `tool-4-0` | **`issue_refund` moves the money** |
 | 9 | `llm-5` | Model asks to send the email |
-| 10 | `tool-5-0` | `send_email` |
+| 10 | `tool-5-0` | `send_email` posts to the mailer with `email:{run}:{step}` |
 | 11 | `llm-6` | Model writes the final answer |
 
 With `--delay 2s` the four model calls put step 8 at about eight seconds, step 9
@@ -60,6 +63,7 @@ the next section.
 go build -o ./bin/agent ./cmd/agent
 
 go run ./cmd/provider --addr :8081 --allow-over-refunds
+go run ./cmd/mailer   --addr :8083
 go run ./cmd/mockllm  --addr :8082 --delay 2s
 go run ./cmd/seed     --db orders.db --provider http://localhost:8081
 ./bin/agent           --addr :8080 --db orders.db --provider http://localhost:8081 \
@@ -219,6 +223,176 @@ whatever the agent touched, including `{"sent":true,"to":"customer@example.com"}
 so the TTL is a **data retention window**. Seven days clears the floor and
 survives a weekend, so a run that broke on Friday is still inspectable on Monday.
 
+## Stage 3: the gap the store cannot close
+
+Two failures survive a perfect store, and they need different fixes.
+
+### A side effect that happened and was never recorded
+
+The provider commits the refund, then stalls past the agent's deadline. `Step`
+returns before `Set`, so the step is never written, and the retry runs it again.
+
+```sh
+go run ./cmd/provider --allow-over-refunds --slow-refunds 8s
+go run ./cmd/mailer
+go run ./cmd/mockllm
+go run ./cmd/seed
+./bin/agent --timeout 5s
+```
+
+```sh
+for i in 1 2 3; do
+  curl -s -w ' <- %{http_code}\n' -X POST localhost:8080/tickets \
+    -H 'content-type: application/json' \
+    -d '{"run_id":"r4","message":"i was charged twice for order 4512"}'
+done
+```
+
+Before the fix, three attempts and three refunds:
+
+```
+replayed=0 ran=7   504
+replayed=7 ran=0   504
+replayed=7 ran=0   504
+```
+
+**`replayed=7 ran=0` while the ledger grows.** The engine reports that it did no
+work at all on an attempt that issued a refund, and it is not lying: the only
+evidence anything happened was in a response it never received.
+
+The cause was in `tools.IssueRefund`, which built its idempotency key with
+`rand.Text()` *inside* the call. A fresh key per call means two calls meaning
+one refund look like two refunds. The key now comes from the step:
+
+```
+Idempotency-Key: refund:{runID}:{stepName}
+```
+
+Identical on every attempt, because the run id and the step name both are.
+`tools.WithStepKey` puts it on the context in the agent's closure, which is the
+only place holding both halves. `IssueRefund` **fails** when it is absent rather
+than falling back to a random key, because a fallback would restore the bug the
+first time a caller forgot.
+
+Afterwards, the same three commands:
+
+```
+replayed=0  ran=7   504   took=5.00127225s
+replayed=7  ran=4   200   took=384.062292ms
+replayed=11 ran=0   200   took=279.983209ms
+```
+
+One refund. The second attempt is also **thirteen times faster**, because the
+provider's 8 second stall is gated on actually creating something and a
+deduplicated reply skips it. The fix removes the cause of the timeout, not just
+the duplicate.
+
+### Two attempts of one run at the same time
+
+```sh
+go run ./cmd/provider --allow-over-refunds
+./bin/agent --timeout 60s
+```
+
+```sh
+for i in 1 2; do
+  curl -s -X POST localhost:8080/tickets -H 'content-type: application/json' \
+    -d '{"run_id":"r6","message":"i was charged twice for order 4512"}' &
+done
+wait
+```
+
+The `&` matters. Run these sequentially and the first finishes in 600ms, the
+second replays everything, and nothing goes wrong.
+
+**One refund, two emails.** The idempotency key holds under concurrency, because
+both requests compute the same key and the provider's lookup and append are one
+critical section. `send_email` has no key and nothing else protects it.
+
+That is the argument for a run lock rather than a key per step: the key protects
+exactly one step, and you owe one for every step that touches the outside world,
+forever. The next tool someone adds is a coin flip.
+
+`--racy-idempotency` makes it worse on purpose. It splits the provider's key
+lookup from the append, so two concurrent requests both miss and both create:
+
+```sh
+go run ./cmd/provider --allow-over-refunds --racy-idempotency
+```
+
+Two refunds. No real payment provider behaves this way — Stripe returns 409
+Conflict while a key is still in flight — but from the outside you cannot tell
+which kind you are calling, because both answer 201 the first time.
+
+### The lock
+
+`SET NX PX` to take it, a Lua compare-and-delete to release it:
+
+```lua
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+end
+return 0
+```
+
+The acquire needs no script because Redis ships that conditional as the `NX`
+flag. There is no "delete if equal" flag, so the release is a script. A `GET`
+then `DEL` would let a holder whose lease expired delete the lock of whoever
+took it next.
+
+The token is random, and it is the **only** identifier in this engine that must
+never repeat. Everything else has to be deterministic.
+
+With the lock, against the racy provider, the loser gets a 409:
+
+```
+level=INFO msg="ticket received" req=ISY7R7FW run=r8
+level=INFO msg="ticket received" req=DLBBJNHK run=r8
+level=WARN msg="run is already in flight, refusing" req=DLBBJNHK run=r8
+level=INFO msg="email sent" to_domain=example.com
+level=INFO msg="ticket done" req=ISY7R7FW run=r8 replayed=0 ran=11
+```
+
+One run, one refund, one email.
+
+**The lock is not the safety mechanism.** Its TTL can expire while work is still
+in flight, and then it has told you a lie. What makes the money safe is the
+idempotency key, which holds whether the lock worked or not. The lock stops
+waste and covers the steps that do not have a key yet.
+
+### The email needed both
+
+The lock fixes concurrency: two attempts cannot overlap, so the customer gets
+one email. It does nothing about a **sequential** retry where an attempt sent
+the mail and died before `tool-5-0` was recorded, because those two attempts
+never overlapped.
+
+So `send_email` carries a key too, `email:{runID}:{stepName}`, and `cmd/mailer`
+deduplicates on it the way `cmd/provider` does. The mailer is modelled on
+Resend, which documents an `Idempotency-Key` header and keeps keys for 24 hours.
+
+```sh
+go run ./cmd/mailer --slow-sends 8s --ignore-idempotency   # a mailer with no deduplication
+./bin/agent --timeout 5s
+```
+
+Two attempts, two emails. Drop `--ignore-idempotency` and the second attempt
+sends the key the mailer already has:
+
+```
+replayed=0 ran=9   504
+replayed=9 ran=2   200   took=296.716417ms
+  msg="email already sent, replayed" step=...:tool-5-0
+```
+
+One email, and the retry finishes rather than timing out again.
+
+**The TTLs do not line up, and that is a real gap.** Resend keeps keys for 24
+hours and `justonce` keeps step results for seven days. A retry that lands in
+between finds the step gone from Redis *and* the key gone from the mailer, and
+sends a second email. `mailer.TestAnExpiredKeySendsAgain` pins it with a
+controlled clock. Nothing on our side can prevent it.
+
 ## Running the tests
 
 ```sh
@@ -229,6 +403,7 @@ go test ./... -race
 ok  	github.com/pixperk/durable-refund-agent/agent
 ok  	github.com/pixperk/durable-refund-agent/justonce
 ok  	github.com/pixperk/durable-refund-agent/llm
+ok  	github.com/pixperk/durable-refund-agent/mailer
 ok  	github.com/pixperk/durable-refund-agent/provider
 ok  	github.com/pixperk/durable-refund-agent/tools
 ```
@@ -242,9 +417,14 @@ set -a; source .env; set +a
 go test -tags=redis ./justonce/... -race -count=1
 ```
 
-Fourteen tests, each with its own run id and its own cleanup, so they run in
-parallel against one database and leave nothing behind. The one that matters
-most is `TestAMissIsNotAnError`: go-redis reports a missing key as `redis.Nil`,
+Each test gets its own run id and cleans up after itself, so they run in
+parallel against one database and leave nothing behind. The run lock has its
+own set: a second holder refused, a wrong-token release keeping the lock, the
+right token releasing it, the TTL actually being set, the lock key staying out
+of the step keyspace, and ten goroutines racing for one run with exactly one
+winner.
+
+The one that matters most is `TestAMissIsNotAnError`: go-redis reports a missing key as `redis.Nil`,
 and returning that as an error makes every first attempt look like a broken
 store, so the agent would refuse every ticket it had not seen before.
 
@@ -258,15 +438,16 @@ critical section covering an idempotency-key lookup *and* the append that
 follows it, and a test suite that does not run with `-race` is not exercising
 the concurrency it appears to.
 
-Four tests are pinned to current behaviour rather than to desired behaviour,
-and are meant to change when the behaviour does:
+Three tests are pinned to current behaviour rather than to desired behaviour,
+and are meant to change when the behaviour does. A fourth, `tools.TestEveryRefundCallSendsADifferentKey`, pinned the stage 0 random key
+until stage 3 and has now inverted into
+`tools.TestEveryRefundCallForOneStepSendsTheSameKey`:
 
 | Test | Why it exists |
 |---|---|
-| `tools.TestEveryRefundCallSendsADifferentKey` | The stage 0 bug. The key is generated inside the call, so two calls meaning one refund look like two refunds. Stage 3 derives it from the step instead, and this test has to be inverted then. |
 | `provider.TestNoProtectionsReproduceTheDoubleRefund` | Prints the ledger under `-v`, so the failure in the post can be reproduced from the test suite alone. |
 | `justonce.TestKeysCollideAcrossTheSeparator` | `key` joins `run_id` and the step name with a colon and escapes neither, so the engine cannot uniquely address a pair. What closes the hole is the handler validating `run_id` against `[A-Za-z0-9_-]{1,64}`, which is worth knowing before trusting the engine on its own. |
-| `justonce.TestSetOverwrites` | `Set` is a plain `SET`, so a second write to a finished step replaces it. Nothing does that today, because `Step` reads before it writes. Two attempts running at once could, and that is the run lock's job at stage 3. Revisit when the lock lands. |
+| `justonce.TestSetOverwrites` | `Set` is a plain `SET`, so a second write to a finished step replaces it. `Step` reads before it writes, and since stage 3 the run lock stops two attempts overlapping, so nothing reaches it. It stays pinned because the safety is the lock's, not the store's, and a lock whose TTL expires hands the problem straight back. |
 
 ## The shape it will take
 

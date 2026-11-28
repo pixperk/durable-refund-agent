@@ -105,7 +105,7 @@ func TestEverySchemaIsWellFormed(t *testing.T) {
 		ListCharges(NewProviderClient("http://127.0.0.1:1", nil)),
 		GetRefundPolicy(),
 		IssueRefund(NewProviderClient("http://127.0.0.1:1", nil)),
-		SendEmail(nil),
+		SendEmail(nil, NewMailerClient("http://127.0.0.1:1", nil)),
 	)
 
 	for _, tl := range reg.Defs() {
