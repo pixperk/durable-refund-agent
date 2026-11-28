@@ -21,6 +21,11 @@ type ledgerEntry struct {
 	OrderID     string `json:"order_id"`
 	ChargeID    string `json:"charge_id"`
 	AmountPaise int64  `json:"amount_paise"`
+
+	// IdempotencyKey is what makes our own earlier attempt recognisable. Shape
+	// cannot do it: a replay and a deliberate second refund of the same charge
+	// for the same amount are identical in every other field.
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
 // refuseBeyondSurplus decides whether a refund is one the merchant owes.
@@ -32,7 +37,7 @@ type ledgerEntry struct {
 // It returns ok=false along with a refusal for the model to read. A refusal
 // rather than an error on purpose: the model asked for something it is not
 // allowed to have, and it can choose a smaller amount or a different charge.
-func (p *ProviderClient) refuseBeyondSurplus(ctx context.Context, orders *sql.DB, orderID, chargeID string, want int64) (string, bool, error) {
+func (p *ProviderClient) refuseBeyondSurplus(ctx context.Context, orders *sql.DB, orderID, chargeID, idempotencyKey string, want int64) (string, bool, error) {
 	var owed int64
 	err := orders.QueryRowContext(ctx, `SELECT amount_paise FROM orders WHERE id = ?`, orderID).Scan(&owed)
 	switch {
@@ -67,28 +72,56 @@ func (p *ProviderClient) refuseBeyondSurplus(ctx context.Context, orders *sql.DB
 		return out, false, rerr
 	}
 
-	surplus := charged - owed - refunded
-	if want <= surplus {
-		return "", true, nil
-	}
-
-	// A repeat of this exact charge and amount may be our own earlier attempt
-	// whose step was never recorded, and refusing it would leave the money
-	// moved and the run believing it was not. Let it through: the provider
-	// holds the idempotency key and answers with the original. If it is not a
-	// replay, the provider's own per-charge guard stops it, because a charge
-	// can never be refunded beyond what it was charged.
+	// Checked before either gate, and the order matters.
+	//
+	// A refund already carrying this step's key is our own earlier attempt
+	// whose step was never recorded. Refusing it would leave the money moved
+	// and the run believing it was not, so it goes through and the provider
+	// answers with the original rather than creating a second.
+	//
+	// Matched on the key and not on the shape. Shape cannot tell a replay from
+	// a deliberate repeat — same charge, same amount, same everything — so a
+	// shape match hands anyone willing to split a refund into equal pieces a
+	// way past both gates below.
 	for _, e := range entries {
-		if e.Kind == "refund" && e.ChargeID == chargeID && e.AmountPaise == want {
+		if e.Kind == "refund" && e.IdempotencyKey == idempotencyKey {
 			return "", true, nil
 		}
 	}
 
-	out, rerr := refusal(
-		"order %s was charged %d paise and is worth %d, and %d has already been refunded, "+
-			"so only %d paise of surplus is refundable and %d was asked for",
-		orderID, charged, owed, refunded, max(surplus, 0), want)
-	return out, false, rerr
+	// The surplus rule first: it says whether the money is owed at all.
+	// Refusing for approval a refund that is not owed would tell the model a
+	// human could authorise it, and no human can authorise a refund of money
+	// the customer never overpaid.
+	if surplus := charged - owed - refunded; want > surplus {
+		out, rerr := refusal(
+			"order %s was charged %d paise and is worth %d, and %d has already been refunded, "+
+				"so only %d paise of surplus is refundable and %d was asked for",
+			orderID, charged, owed, refunded, max(surplus, 0), want)
+		return out, false, rerr
+	}
+
+	// The approval gate, measured on what the order's refunds would total and
+	// not on this one request.
+	//
+	// Per request it is not a threshold at all: three refunds of 129900 each
+	// each satisfy a 200000 limit and together move 389700, and nothing has to
+	// be evading anything for that to happen. A model splitting the work by
+	// charge, which is the obvious way to do it, walks through a per-request
+	// limit without trying.
+	//
+	// Nothing here can ask a human yet, so this refuses. Stage 6 turns the
+	// refusal into a pause.
+	if total := refunded + want; total > ApprovalThreshold {
+		out, rerr := refusal(
+			"refunding %d paise would take the total refunded on order %s to %d, "+
+				"above the %d paise that can be refunded without human approval, "+
+				"so this refund needs a human and cannot be issued here",
+			want, orderID, total, ApprovalThreshold)
+		return out, false, rerr
+	}
+
+	return "", true, nil
 }
 
 // ledgerFor reads every entry the provider holds for an order.
@@ -236,7 +269,7 @@ func IssueRefund(p *ProviderClient, orders *sql.DB) Tool {
 				return "", errors.New("issue_refund: no step key in context")
 			}
 
-			if out, allowed, err := p.refuseBeyondSurplus(ctx, orders, a.OrderID, a.ChargeID, a.AmountPaise); err != nil {
+			if out, allowed, err := p.refuseBeyondSurplus(ctx, orders, a.OrderID, a.ChargeID, "refund:"+key, a.AmountPaise); err != nil {
 				return "", err
 			} else if !allowed {
 				return out, nil

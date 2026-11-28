@@ -506,9 +506,11 @@ func newSurplusStub(t *testing.T, entries []string) (*ProviderClient, *provStub)
 		mu.Lock()
 		next++
 		id := fmt.Sprintf("rf_%d", next)
+		// the key is recorded on the entry, as the real provider records it:
+		// without it the caller cannot recognise its own earlier attempt.
 		ledger = append(ledger, fmt.Sprintf(
-			`{"id":%q,"kind":"refund","charge_id":%q,"amount_paise":%d}`,
-			id, req.ChargeID, req.AmountPaise))
+			`{"id":%q,"kind":"refund","charge_id":%q,"amount_paise":%d,"idempotency_key":%q}`,
+			id, req.ChargeID, req.AmountPaise, r.Header.Get("Idempotency-Key")))
 		mu.Unlock()
 
 		s.mu.Lock()
@@ -526,25 +528,31 @@ func newSurplusStub(t *testing.T, entries []string) (*ProviderClient, *provStub)
 
 // TestOnlyTheSurplusOnAnOrderIsRefundable is the bug, reproduced and stopped.
 //
-// A real run refunded all three charges on a triple-charged order: the
-// customer kept the item and got every rupee back. Each refund was its own
-// step with its own idempotency key, so the engine executed each exactly once
-// and nothing below could tell that the third was the payment itself.
+// A real run refunded every charge on an over-charged order: the customer kept
+// the item and got all of the money back. Each refund was its own step with its
+// own idempotency key, so the engine executed each exactly once and nothing
+// below could tell that one of them was the payment itself.
+//
+// The amounts are chosen so the whole surplus stays under ApprovalThreshold,
+// which keeps this about the surplus rule alone. The gate has its own tests.
 func TestOnlyTheSurplusOnAnOrderIsRefundable(t *testing.T) {
 	t.Parallel()
 
+	// a desk mat worth 59900, charged four times: three duplicates, 179700 of
+	// surplus, and the fourth charge is what the customer actually owes.
 	p, s := newSurplusStub(t, []string{
-		`{"id":"ch_5","kind":"charge","order_id":"7004","amount_paise":129900}`,
-		`{"id":"ch_6","kind":"charge","order_id":"7004","amount_paise":129900}`,
-		`{"id":"ch_7","kind":"charge","order_id":"7004","amount_paise":129900}`,
+		`{"id":"ch_8","kind":"charge","order_id":"8004","amount_paise":59900}`,
+		`{"id":"ch_9","kind":"charge","order_id":"8004","amount_paise":59900}`,
+		`{"id":"ch_10","kind":"charge","order_id":"8004","amount_paise":59900}`,
+		`{"id":"ch_11","kind":"charge","order_id":"8004","amount_paise":59900}`,
 	})
-	tl := IssueRefund(p, ordersWorth(t, newOrdersDB(t), "7004", 129900))
+	tl := IssueRefund(p, ordersWorth(t, newOrdersDB(t), "8004", 59900))
 
-	// exactly what the model asked for on the run that went wrong: one refund
-	// per charge, each a separate step.
+	// exactly what the model asks for: one refund per charge, each a separate
+	// step, with no rule of its own about how many are duplicates.
 	var refused int
-	for i, charge := range []string{"ch_5", "ch_6", "ch_7"} {
-		args := fmt.Sprintf(`{"order_id":"7004","charge_id":%q,"amount_paise":129900}`, charge)
+	for i, charge := range []string{"ch_8", "ch_9", "ch_10", "ch_11"} {
+		args := fmt.Sprintf(`{"order_id":"8004","charge_id":%q,"amount_paise":59900}`, charge)
 
 		got, err := tl.Run(stepCtx(fmt.Sprintf("run_1:tool-%d-0", i)), json.RawMessage(args))
 		if err != nil {
@@ -556,12 +564,105 @@ func TestOnlyTheSurplusOnAnOrderIsRefundable(t *testing.T) {
 	}
 
 	if refused != 1 {
-		t.Errorf("%d of the three refunds were refused, want exactly 1", refused)
+		t.Errorf("%d of the four refunds were refused, want exactly 1", refused)
 	}
-	// the number that matters: the customer paid for one laptop stand and
-	// keeps the money for one laptop stand.
+	// the number that matters: the customer paid for one desk mat and keeps
+	// the money for one desk mat.
+	if n := s.count(); n != 3 {
+		t.Errorf("%d refunds reached the provider, want 3: the order is worth one of the four charges", n)
+	}
+}
+
+// TestTheApprovalGateCountsTheOrdersTotal is the bypass that a live run walked
+// through without trying.
+//
+// The policy says a refund above ApprovalThreshold needs a human. Measured per
+// request that is not a threshold: an order charged three times at 129900 is
+// refunded in three requests, every one of them under the limit, and 389700
+// moves with nothing pausing. The model was not evading anything — splitting
+// the work by charge is the obvious way to do it.
+func TestTheApprovalGateCountsTheOrdersTotal(t *testing.T) {
+	t.Parallel()
+
+	p, s := newSurplusStub(t, []string{
+		`{"id":"ch_4","kind":"charge","order_id":"8003","amount_paise":129900}`,
+		`{"id":"ch_5","kind":"charge","order_id":"8003","amount_paise":129900}`,
+		`{"id":"ch_6","kind":"charge","order_id":"8003","amount_paise":129900}`,
+	})
+	tl := IssueRefund(p, ordersWorth(t, newOrdersDB(t), "8003", 129900))
+
+	var refusals []string
+	for i, charge := range []string{"ch_5", "ch_6"} {
+		args := fmt.Sprintf(`{"order_id":"8003","charge_id":%q,"amount_paise":129900}`, charge)
+
+		got, err := tl.Run(stepCtx(fmt.Sprintf("run_1:tool-%d-0", i)), json.RawMessage(args))
+		if err != nil {
+			t.Fatalf("refunding %s: %v", charge, err)
+		}
+		if strings.Contains(got, `"error"`) {
+			refusals = append(refusals, got)
+		}
+	}
+
+	// the first is 129900, under the line. the second would take the order to
+	// 259800, over it, and is held however it is split.
+	if len(refusals) != 1 {
+		t.Fatalf("%d of the two refunds were held for approval, want 1", len(refusals))
+	}
+	if !strings.Contains(refusals[0], "259800") {
+		t.Errorf("the refusal %q does not say what the total would be", refusals[0])
+	}
+	if !strings.Contains(refusals[0], "approval") {
+		t.Errorf("the refusal %q does not say a human is needed", refusals[0])
+	}
+	if n := s.count(); n != 1 {
+		t.Errorf("%d refunds reached the provider, want 1", n)
+	}
+}
+
+// TestSplittingARefundDoesNotEvadeTheGate is the same rule against the obvious
+// workaround: many small refunds rather than one large one.
+func TestSplittingARefundDoesNotEvadeTheGate(t *testing.T) {
+	t.Parallel()
+
+	p, s := newSurplusStub(t, []string{
+		`{"id":"ch_1","kind":"charge","order_id":"8003","amount_paise":500000}`,
+		`{"id":"ch_2","kind":"charge","order_id":"8003","amount_paise":500000}`,
+	})
+	tl := IssueRefund(p, ordersWorth(t, newOrdersDB(t), "8003", 500000))
+
+	// five refunds of 100000 against a surplus of 500000: every one of them
+	// comfortably under a 200000 limit.
+	var reached int
+	for i := range 5 {
+		args := `{"order_id":"8003","charge_id":"ch_2","amount_paise":100000}`
+
+		got, err := tl.Run(stepCtx(fmt.Sprintf("run_1:tool-%d-0", i)), json.RawMessage(args))
+		if err != nil {
+			t.Fatalf("refund %d: %v", i, err)
+		}
+		if !strings.Contains(got, `"error"`) {
+			reached++
+		}
+	}
+
+	// two get through and take the total to 200000; the third would cross it.
 	if n := s.count(); n != 2 {
-		t.Errorf("%d refunds reached the provider, want 2: the order is worth one of the three charges", n)
+		t.Errorf("%d refunds reached the provider, want 2: splitting walked through the gate", n)
+	}
+	if reached != 2 {
+		t.Errorf("%d refunds were allowed, want 2", reached)
+	}
+}
+
+// TestTheGateAndThePolicyShareOneNumber is a guard against the drift that
+// makes this kind of rule useless: prose saying one limit while the code
+// enforces another, invisible until a refund that should have paused does not.
+func TestTheGateAndThePolicyShareOneNumber(t *testing.T) {
+	t.Parallel()
+
+	if !strings.Contains(Policy, fmt.Sprint(ApprovalThreshold)) {
+		t.Errorf("the policy the model reads does not mention %d:\n%s", ApprovalThreshold, Policy)
 	}
 }
 
@@ -643,7 +744,7 @@ func TestARepeatOfOurOwnRefundIsLetThrough(t *testing.T) {
 	// very charge and amount being asked for again.
 	ledger := `[{"id":"ch_1","kind":"charge","order_id":"4512","amount_paise":150000},` +
 		`{"id":"ch_2","kind":"charge","order_id":"4512","amount_paise":150000},` +
-		`{"id":"rf_1","kind":"refund","order_id":"4512","charge_id":"ch_2","amount_paise":150000}]`
+		`{"id":"rf_1","kind":"refund","order_id":"4512","charge_id":"ch_2","amount_paise":150000,"idempotency_key":"refund:run_1:tool-4-0"}]`
 
 	p, s := newSurplusStub(t, ledgerRows(t, ledger))
 	tl := IssueRefund(p, newOrdersDB(t))

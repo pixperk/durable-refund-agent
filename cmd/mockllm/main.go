@@ -191,6 +191,10 @@ func (s *server) next(msgs []message) (message, string) {
 			return say("I could not find a duplicate charge for this order."), "stop"
 		}
 		return call("issue_refund", map[string]any{
+			// order_id as well as the charge: issue_refund works out how much
+			// of an order is surplus, and that needs what the order is worth,
+			// which only the orders database knows.
+			"order_id":     s.orderID,
 			"charge_id":    dup.ID,
 			"amount_paise": dup.AmountPaise,
 		}), "tool_calls"

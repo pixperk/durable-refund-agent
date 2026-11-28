@@ -1,6 +1,7 @@
 # local-only planning files
 PLAN.md
 CLAUDE.md
+blog.md
 .claude/
 
 # secrets

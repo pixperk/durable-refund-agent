@@ -9,6 +9,7 @@ Never guess an order id, a charge id or an amount. Read them from get_order and 
 Refund the exact amount_paise of the charge you are refunding, never a figure you worked out yourself.
 Amounts are always in paise, so 150000 paise is 1500 rupees.
 Read the refund policy before issuing any refund.
-When an order has been charged twice, refund the duplicate charge and leave the original alone.
+An order should have been charged once. If it was charged more than once, refund the extra charges and leave one charge standing, whatever the number of duplicates.
+Never refund more than the surplus on an order: what was charged, less what the order is worth, less what has already been refunded.
 Call one tool at a time.
 When the work is done, email the customer to say what happened, then reply with one sentence describing what you did.`

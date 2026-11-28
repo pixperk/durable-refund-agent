@@ -22,6 +22,14 @@ type entry struct {
 	ChargeID    string    `json:"charge_id,omitempty"` // refunds only: what it refunds
 	AmountPaise int64     `json:"amount_paise"`        // unit in the name, never guessed
 	CreatedAt   time.Time `json:"created_at"`
+
+	// IdempotencyKey is the key that created this refund, echoed back.
+	//
+	// Without it a caller reading the ledger cannot tell its own earlier
+	// attempt from somebody else's identical refund: same charge, same amount,
+	// same everything. Stripe exposes the key on the object it created for the
+	// same reason. Charges carry none, because they are not made through a key.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 // Options turns the provider's failure modes on. every one of them exists so a

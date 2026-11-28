@@ -68,6 +68,9 @@ func (p *Provider) recordRefund(key, chargeID string, paise int64) (entry, bool,
 		ChargeID:    chargeID,
 		AmountPaise: paise,
 		CreatedAt:   p.now(),
+		// recorded on the entry, not only in byKey, so a caller reading the
+		// ledger can recognise a refund as its own.
+		IdempotencyKey: key,
 	}
 	p.entries = append(p.entries, e)
 	p.byKey[key] = e
