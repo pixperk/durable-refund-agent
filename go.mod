@@ -2,15 +2,19 @@ module github.com/pixperk/durable-refund-agent
 
 go 1.27.3
 
-require modernc.org/sqlite v1.63.0
+require (
+	github.com/redis/go-redis/v9 v9.24.1
+	github.com/upstash/qstash-go v1.0.0
+	modernc.org/sqlite v1.63.0
+)
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
+	github.com/golang-jwt/jwt/v5 v5.2.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
-	github.com/redis/go-redis/v9 v9.24.1 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	go.uber.org/atomic v1.12.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect

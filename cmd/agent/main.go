@@ -1,16 +1,22 @@
 // Command agent serves the refund agent over HTTP.
 //
-// POST /tickets runs the whole loop inline, under a deadline that imitates a
-// serverless function's limit. Every step is memoized against the caller's
-// run_id, so a client that retries under the same id replays what finished and
-// resumes the rest.
+// POST /tickets accepts one ticket, keyed by the caller's run_id. Every step is
+// memoized against that id, so an attempt that stops partway replays what
+// finished and resumes the rest.
 //
 // Set REDIS_URL and the steps go to Upstash Redis, so a restart or a second
 // instance replays them. Leave it unset and the store is a map in this
 // process, which is stage 1: a restart or a second copy finds nothing to
 // replay and does the whole run again.
 //
-// Run order for a demo is provider, mockllm, seed, then this.
+// Set QSTASH_TOKEN and the service stops running the loop inline. POST /tickets
+// then records the ticket, publishes one message and answers 202, and QStash
+// drives the run through POST /runs/continue, one round per delivery, until a
+// round returns the final answer. Leave it unset and /tickets runs the loop in
+// the request, which is stage 3: a run that outlives the deadline moves again
+// only when the client retries.
+//
+// Run order for a demo is provider, mailer, mockllm, seed, then this.
 package main
 
 import (
@@ -42,12 +48,30 @@ import (
 // a ticket body larger than this is not a support message.
 const maxBody = 64 << 10
 
+// unlockTimeout bounds releasing the run lock on a context that is already
+// finished with.
+const unlockTimeout = 5 * time.Second
+
+// lockMargin is how much longer than one round the run lock lives.
+//
+// It is small on purpose. The handler releases the lock on every path it
+// returns through, so the ttl only decides how long a crashed invocation blocks
+// the run, and that wants to be short: a 409 costs one of QStash's deliveries,
+// and a generous margin here spends the whole budget refusing a run nobody is
+// working on. It only has to outlast writing the response.
+const lockMargin = 5 * time.Second
+
 // runIDPattern bounds a value that arrives in the request body, goes into every
 // log line for the run, and from stage 2 onwards becomes part of a redis key.
 // 64 characters holds a uuid or a ulid with room to spare, and the character
 // set leaves no way to smuggle in a separator, a newline or a key that
 // addresses something else.
 var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// errRunLocked says another invocation holds this run's lock. It is a refusal
+// rather than a failure, and the two callers answer it differently: a client
+// gets a 409 and decides for itself, QStash gets a 409 and delivers again.
+var errRunLocked = errors.New("this run is already being worked on")
 
 type server struct {
 	agent *agent.Agent
@@ -61,6 +85,10 @@ type server struct {
 	// returned and released. Too short and a slow invocation loses its lock
 	// while still working; too long and a crashed one blocks the run.
 	lockTTL time.Duration
+
+	// queue is nil when QSTASH_TOKEN is unset, and that nil is what selects
+	// stage 3 behaviour in handleTicket rather than a flag or a mode constant.
+	queue *queue
 }
 
 func main() {
@@ -79,7 +107,7 @@ func run() error {
 		llmURL    = flag.String("llm", "http://localhost:8082/v1", "base url of the chat completions api")
 		model     = flag.String("model", "mock", "model name to send; openai/gpt-oss-20b against groq")
 		timeout   = flag.Duration("timeout", 10*time.Second,
-			"deadline for one ticket, imitating a serverless limit")
+			"deadline for one round, imitating a serverless limit")
 		stepTTL = flag.Duration("step-ttl", justonce.DefaultTTL,
 			"how long a step result lives in redis; must exceed the longest a run can take")
 	)
@@ -106,6 +134,13 @@ func run() error {
 	}
 	defer closeStore()
 
+	// the token and the signing keys come from the environment too, and for the
+	// same reason. this one refuses to start if it is half configured.
+	q, err := openQueue(*timeout)
+	if err != nil {
+		return err
+	}
+
 	prov := tools.NewProviderClient(*provider, nil)
 	reg := tools.New(
 		tools.GetOrder(db),
@@ -121,19 +156,24 @@ func run() error {
 		agent:   agent.New(llm.NewClient(*llmURL, *model, apiKey), reg),
 		store:   store,
 		timeout: *timeout,
-		// generous margin over the request deadline: the handler releases the
-		// lock itself, so the ttl only matters when it never gets the chance.
-		lockTTL: *timeout + 30*time.Second,
+		lockTTL: *timeout + lockMargin,
+		queue:   q,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /tickets", s.handleTicket)
+	if q != nil {
+		// mounted only when the signing keys are there. an endpoint that drives
+		// refunds and cannot verify a signature is an endpoint anyone who
+		// learns the url can drive.
+		mux.HandleFunc("POST /runs/continue", s.handleContinue)
+	}
 
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		// must outlast the per-ticket deadline, or the server cuts the response
+		// must outlast the per-round deadline, or the server cuts the response
 		// off before the handler can report that it ran out of time.
 		WriteTimeout:   *timeout + 15*time.Second,
 		IdleTimeout:    60 * time.Second,
@@ -153,7 +193,9 @@ func run() error {
 		"mailer", *mailerURL,
 		"llm", *llmURL,
 		"model", *model,
-		"ticket_timeout", *timeout,
+		"round_timeout", *timeout,
+		// which of the two shapes is running, in the line a screenshot shows.
+		"tickets", ticketMode(q),
 		// whether a key is set, never the key.
 		"api_key_set", apiKey != "",
 	)
@@ -178,7 +220,7 @@ func run() error {
 	}
 
 	// a fresh context: ctx is already cancelled, and passing it would give
-	// Shutdown no time at all and kill the ticket still in flight.
+	// Shutdown no time at all and kill the round still in flight.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), *timeout+5*time.Second)
 	defer cancel()
 
@@ -186,6 +228,13 @@ func run() error {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	return <-errs
+}
+
+func ticketMode(q *queue) string {
+	if q == nil {
+		return "inline"
+	}
+	return "queued"
 }
 
 // openOrders opens the database and proves it is there. sql.Open is lazy, so
@@ -218,30 +267,14 @@ func openOrders(path string) (*sql.DB, error) {
 	return db, nil
 }
 
+type ticket struct {
+	RunID   string `json:"run_id"`
+	Message string `json:"message"`
+}
+
 func (s *server) handleTicket(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		RunID   string `json:"run_id"`
-		Message string `json:"message"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad body"})
-		return
-	}
-	if req.Message == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message is required"})
-		return
-	}
-	if req.RunID == "" {
-		// the server cannot mint this. an id generated here would be new on
-		// every attempt, so a retry would be a fresh run and would redo
-		// everything, which is the failure the engine exists to stop.
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "run_id is required"})
-		return
-	}
-	if !runIDPattern.MatchString(req.RunID) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "run_id must be 1 to 64 characters of letters, digits, underscore or hyphen",
-		})
+	req, ok := decodeTicket(w, r)
+	if !ok {
 		return
 	}
 
@@ -250,30 +283,58 @@ func (s *server) handleTicket(w http.ResponseWriter, r *http.Request) {
 	// makes a replay legible in the log.
 	reqID := rand.Text()[:8]
 
+	log := slog.With("req", reqID, "run", req.RunID)
+	log.Info("ticket received", "chars", len(req.Message))
+
+	if s.queue != nil {
+		s.enqueueTicket(w, r, log, reqID, req)
+		return
+	}
+	s.runTicketInline(w, r, log, reqID, req)
+}
+
+func decodeTicket(w http.ResponseWriter, r *http.Request) (ticket, bool) {
+	var req ticket
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad body"})
+		return ticket{}, false
+	}
+	if req.Message == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message is required"})
+		return ticket{}, false
+	}
+	if req.RunID == "" {
+		// the server cannot mint this. an id generated here would be new on
+		// every attempt, so a retry would be a fresh run and would redo
+		// everything, which is the failure the engine exists to stop.
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "run_id is required"})
+		return ticket{}, false
+	}
+	if !runIDPattern.MatchString(req.RunID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "run_id must be 1 to 64 characters of letters, digits, underscore or hyphen",
+		})
+		return ticket{}, false
+	}
+	return req, true
+}
+
+// runTicketInline is stage 3: the whole loop inside the request.
+//
+// It is kept so every demo before stage 4 still runs with no QStash account,
+// and because the two handlers side by side are the point. The work is the
+// same, the deadline is the same, and the only difference is who is left
+// holding the run when the deadline arrives. Here it is the client.
+func (s *server) runTicketInline(w http.ResponseWriter, r *http.Request, log *slog.Logger, reqID string, req ticket) {
 	// the deadline a serverless platform would impose. the agent sets none of
 	// its own, so this is the only thing bounding the loop.
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
 
-	log := slog.With("req", reqID, "run", req.RunID)
-	log.Info("ticket received", "chars", len(req.Message))
+	answer, err := s.round(ctx, log, req.RunID, func() (string, error) { return req.Message, nil })
 
-	// one invocation of a run at a time. the token is random on purpose, and it
-	// is the only identifier here that must never repeat: it is what proves the
-	// lock is still ours when we come to release it. every other name in this
-	// engine has to be deterministic, and this one has to not be.
-	token := rand.Text()
-	locked, err := s.store.TryLock(ctx, req.RunID, token, s.lockTTL)
-	if err != nil {
-		log.Error("could not take the run lock", "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{
-			"error": "could not take the run lock",
-			"req":   reqID,
-			"run":   req.RunID,
-		})
-		return
-	}
-	if !locked {
+	switch {
+	case errors.Is(err, errRunLocked):
 		// 409 rather than a wait: holding a connection open for a run we cannot
 		// see is worse than telling the caller to come back. this is also what
 		// stripe answers when an idempotency key is still in flight.
@@ -283,58 +344,89 @@ func (s *server) handleTicket(w http.ResponseWriter, r *http.Request) {
 			"req":   reqID,
 			"run":   req.RunID,
 		})
-		return
-	}
-	defer func() {
-		// the same hazard as the step save, for the same reason. by now ctx is
-		// very likely cancelled or past its deadline, and an Unlock on a dead
-		// context fails, which leaves the run locked until the ttl expires.
-		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer rcancel()
-
-		if err := s.store.Unlock(rctx, req.RunID, token); err != nil {
-			log.Error("could not release the run lock", "err", err, "ttl", s.lockTTL)
-		}
-	}()
-
-	// a fresh handle per attempt, the shared store behind it. the handle holds
-	// the step names this attempt has claimed; the store holds the results.
-	engine := justonce.New(req.RunID, s.store)
-
-	start := time.Now()
-	answer, err := s.agent.Run(ctx, engine, req.Message)
-	took := time.Since(start)
-
-	replayed, ran := engine.Stats()
-	log = log.With("replayed", replayed, "ran", ran)
-
-	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		// what the loop did before this moment has already happened in the
 		// provider and in the customer's inbox. the difference from stage 0 is
 		// that it is now written down: retry under the same run and the steps
 		// below replay instead of happening twice.
-		log.Error("ticket ran out of time", "took", took, "err", err)
+		log.Error("ticket ran out of time", "err", err)
 		writeJSON(w, http.StatusGatewayTimeout, map[string]string{
 			"error": "the agent ran out of time",
 			"req":   reqID,
 			"run":   req.RunID,
 		})
 	case err != nil:
-		log.Error("ticket failed", "took", took, "err", err)
+		log.Error("ticket failed", "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error": err.Error(),
 			"req":   reqID,
 			"run":   req.RunID,
 		})
 	default:
-		log.Info("ticket done", "took", took)
+		log.Info("ticket done")
 		writeJSON(w, http.StatusOK, map[string]string{
 			"answer": answer,
 			"req":    reqID,
 			"run":    req.RunID,
 		})
 	}
+}
+
+// round runs one round of a run under the run lock.
+//
+// It is the only place that drives the agent, so both shapes get the same
+// guarantees: one invocation of a run at a time, the ticket replayed rather
+// than re-read, and the lock released before round returns. That last part
+// matters to the caller that publishes the next round, because a lock still
+// held at that moment turns the next delivery into a 409 it did not need.
+//
+// ticket produces the ticket text the first time the run reaches this point.
+// Afterwards the step replays and the function is never called, which is why
+// the continue path can pass one that only returns an error.
+func (s *server) round(ctx context.Context, log *slog.Logger, runID string, ticket func() (string, error)) (string, error) {
+	// the token is random on purpose, and it is the only identifier here that
+	// must never repeat: it is what proves the lock is still ours when we come
+	// to release it. every other name in this engine has to be deterministic,
+	// and this one has to not be.
+	token := rand.Text()
+	locked, err := s.store.TryLock(ctx, runID, token, s.lockTTL)
+	if err != nil {
+		return "", fmt.Errorf("taking the run lock: %w", err)
+	}
+	if !locked {
+		return "", errRunLocked
+	}
+	defer func() {
+		// the same hazard as the step save, for the same reason. by now ctx is
+		// very likely cancelled or past its deadline, and an Unlock on a dead
+		// context fails, which leaves the run locked until the ttl expires.
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
+		defer rcancel()
+
+		if err := s.store.Unlock(rctx, runID, token); err != nil {
+			log.Error("could not release the run lock", "err", err, "ttl", s.lockTTL)
+		}
+	}()
+
+	// a fresh handle per attempt, the shared store behind it. the handle holds
+	// the step names this attempt has claimed; the store holds the results.
+	engine := justonce.New(runID, s.store)
+
+	// the ticket is a step like any other, so the first round records it and
+	// every round after replays it. that is the whole reason a continue message
+	// can carry a run id and nothing else.
+	message, err := justonce.Step(ctx, engine, "ticket", ticket)
+	if err != nil {
+		return "", err
+	}
+
+	start := time.Now()
+	answer, err := s.agent.Run(ctx, engine, message)
+
+	replayed, ran := engine.Stats()
+	log.Info("round finished", "took", time.Since(start), "replayed", replayed, "ran", ran)
+
+	return answer, err
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
