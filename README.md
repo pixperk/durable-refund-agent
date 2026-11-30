@@ -9,6 +9,14 @@ can crash halfway. This repo is about what you have to build so that a crash,
 a timeout, a retry or two servers racing each other cannot turn one refund
 into three.
 
+The post that goes with this repo walks through the same build, with the bugs
+in the order they happened: [Designing a durable execution engine in Go so my
+AI agent never refunds twice](https://www.pixperk.tech/blog/durable-execution-engine-in-go).
+
+Also on [dev.to](https://dev.to/pixperk/designing-a-durable-execution-engine-in-go-so-my-ai-agent-never-refunds-twice-1h64) (hands-on, run it yourself),
+[Medium](https://medium.com/@pixperk/designing-a-durable-execution-engine-in-go-so-my-ai-agent-never-refunds-twice-c664dde66d76) (the idea in plain words) and
+[LinkedIn](https://www.linkedin.com/pulse/building-durable-execution-engine-so-my-refund-agent-never-mishra-coqhc/) (lessons for teams building agents).
+
 ---
 
 ## The idea in thirty seconds
@@ -122,8 +130,8 @@ process. Two environment variables move it off the box.
 
 | | |
 |---|---|
-| `REDIS_URL` | [Upstash Redis](https://upstash.com/docs/redis). Step results, run locks and approval decisions go here instead of a map, so a second instance can replay what the first one did. |
-| `QSTASH_TOKEN` | [QStash](https://upstash.com/docs/qstash). `POST /tickets` records the ticket, publishes one message and answers 202. QStash then drives the run through `POST /runs/continue`, one round per message, retrying on its own. |
+| `REDIS_URL` | [Upstash Redis](https://upstash.com/docs/redis?utm_source=yashaswi-mishra). Step results, run locks and approval decisions go here instead of a map, so a second instance can replay what the first one did. |
+| `QSTASH_TOKEN` | [QStash](https://upstash.com/docs/qstash?utm_source=yashaswi-mishra). `POST /tickets` records the ticket, publishes one message and answers 202. QStash then drives the run through `POST /runs/continue`, one round per message, retrying on its own. |
 
 Both are optional and independent. With neither, the loop runs inside the
 HTTP request and you retry by hand. See [`.env.example`](.env.example), which
@@ -223,7 +231,7 @@ deliberately absent:
   is the only thing standing between a confused model and your bill.
 
 If you want these solved for you, use [Upstash
-Workflow](https://upstash.com/docs/workflow). This repo is the long way
+Workflow](https://upstash.com/docs/workflow?utm_source=yashaswi-mishra). This repo is the long way
 round, on purpose.
 
 ---
