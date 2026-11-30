@@ -238,4 +238,4 @@ round, on purpose.
 
 ## Licence
 
-TBD.
+MIT. See [LICENSE](LICENSE).
